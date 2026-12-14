@@ -18,6 +18,7 @@ python -m ifclibgen build --split -o out/lib/                 # файл на с
 python -m ifclibgen one example/damper W=650 H=350 -o out/d.ifc   # один тип нестандартного размера
 python -m ifclibgen pack -o out/packages/                     # шаблоны → папки-пакеты
 python -m ifclibgen build --split -o out/lib/ --packages out/packages/ --no-templates   # из пакетов
+python -m ifclibgen fitting tee main=250x300 branch=160 -o out/tee.ifc   # параметрический фитинг воздуховода
 python -m ifclibgen check out/library.ifc                    # схема, геометрия, порты
 python -m ifclibgen.preview out/lib/example-dampers.ifc out/p.png "Example damper 600x400"
 ```

@@ -17,6 +17,26 @@ import ifcopenshell.geom
 import ifcopenshell.util.placement
 import ifcopenshell.util.system
 
+
+def _local_placement(placement):
+    """4x4 matrix of an IfcLocalPlacement chain in the file's own length unit
+    (ifcopenshell 0.8 get_local_placement; 0.9 dropped it)."""
+    m = np.eye(4)
+    while placement is not None:
+        rp = placement.RelativePlacement
+        z = np.array(rp.Axis.DirectionRatios if getattr(rp, "Axis", None) else (0, 0, 1), float)
+        x = np.array(rp.RefDirection.DirectionRatios if getattr(rp, "RefDirection", None) else (1, 0, 0), float)
+        z /= np.linalg.norm(z)
+        x = x - np.dot(x, z) * z
+        x /= np.linalg.norm(x)
+        local = np.eye(4)
+        local[:3, 0], local[:3, 1], local[:3, 2] = x, np.cross(z, x), z
+        local[:3, 3] = rp.Location.Coordinates
+        m = local @ m
+        placement = getattr(placement, "PlacementRelTo", None)
+    return m
+
+
 LIGHT = np.array([0.4, -0.6, 0.7]) / np.linalg.norm([0.4, -0.6, 0.7])
 
 
@@ -39,7 +59,7 @@ def draw(ax, f, t, settings):
     lo, hi = v.min(0), v.max(0)
     size = (hi - lo).max()
     for port in ifcopenshell.util.system.get_ports(t):
-        m = ifcopenshell.util.placement.get_local_placement(port.ObjectPlacement)
+        m = _local_placement(port.ObjectPlacement)
         p, d = m[:3, 3], m[:3, 2]
         ax.quiver(*p, *(d * size * 0.35), color="red", linewidth=2, arrow_length_ratio=0.3)
         ax.scatter(*p, color="red", s=12)
