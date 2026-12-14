@@ -16,6 +16,8 @@ Duct fittings (sizes as 250x300 or 160; see ifclibgen/fittings.py for every para
     python -m ifclibgen fitting bend section=250x300 angle=45 -o out/bend.ifc
     python -m ifclibgen fitting transition inlet=400x250 outlet=200 offset_h=-25 -o out/tr.ifc
     python -m ifclibgen fitting tee main=250x300 branch=160 -o out/tee.ifc
+Duct sections (standard pieces + inserts, connectors) of a project, as CSV for Excel:
+    python -m ifclibgen sections KK-22.ifc -o sections.csv [--write]   (--write: also store the split on each segment)
 Check a built file:
     python -m ifclibgen check out/library.ifc
 """
@@ -63,6 +65,10 @@ def main(argv=None):
     t.add_argument("kind", choices=["bend", "transition", "tee", "tap", "cap"])
     t.add_argument("params", nargs="*")
     t.add_argument("-o", "--out", required=True)
+    sc = sub.add_parser("sections")
+    sc.add_argument("file")
+    sc.add_argument("-o", "--out", required=True)
+    sc.add_argument("--write", action="store_true", help="store the split on each segment and save the file")
     c = sub.add_parser("check")
     c.add_argument("file")
     a = ap.parse_args(argv)
@@ -88,6 +94,16 @@ def main(argv=None):
             os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
             f.write(a.out)
             print(f"{elem.Name} -> {a.out}")
+        elif a.cmd == "sections":
+            import ifcopenshell
+            from . import sections
+            f = ifcopenshell.open(a.file)
+            sch = sections.schedule(f)
+            sections.write_csv(sch, a.out)
+            print(f"{len(sch.runs)} duct runs -> {a.out}")
+            if a.write:
+                sections.write_results(f, sch)
+                f.write(a.file)
         elif a.cmd == "check":
             from .check import check_file
             problems = check_file(a.file)

@@ -518,12 +518,155 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
         return {"FINISHED"}
 
 
+# --------------------------------------------------------------------------
+# sections (звенья)
+
+
+def sections_run_api(tool):
+    return lambda cmd, **kw: tool.Ifc.run(cmd, **kw)
+
+
+class IFCLIB_OT_duct_rules(bpy.types.Operator):
+    """Store the standard piece lengths and the minimum insert on every duct segment type of the project"""
+    bl_idname = "ifclib.duct_rules"
+    bl_label = "Apply to Duct Types"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None
+
+    def execute(self, context):
+        import ifcopenshell.util.element
+        from .ifclibgen import sections
+        tool = _bonsai()
+        ifc = tool.Ifc.get()
+        p = context.scene.ifclib_duct
+        k = _scale(ifc) * 1000
+        n = 0
+        for t in ifc.by_type(SEGMENT_CLASS):
+            m = ifcopenshell.util.element.get_material(t)
+            prof = m.MaterialProfiles[0].Profile if m and m.is_a("IfcMaterialProfileSet") and m.MaterialProfiles else None
+            shape, _ = sections.profile_section(prof, k)
+            if shape is None:
+                continue
+            std = p.std_round if shape == "round" else p.std_rect
+            pset = ifcopenshell.util.element.get_pset(t, sections.PSET_RULE)
+            pset = ifc.by_id(pset["id"]) if pset else tool.Ifc.run("pset.add_pset", product=t, name=sections.PSET_RULE)
+            tool.Ifc.run("pset.edit_pset", pset=pset, properties={"StandardLength": float(std),
+                                                                   "MinInsert": float(p.min_insert)})
+            n += 1
+        self.report({"INFO"}, f"Rule stored on {n} duct type(s)")
+        return {"FINISHED"}
+
+
+class IFCLIB_OT_duct_sections(bpy.types.Operator):
+    """Split every straight duct into standard pieces and inserts, count connectors,
+store the split on each segment (LibGen_DuctSections) and show the summary"""
+    bl_idname = "ifclib.duct_sections"
+    bl_label = "Count Sections"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None
+
+    def execute(self, context):
+        import json
+        from .ifclibgen import sections
+        tool = _bonsai()
+        sch = sections.schedule(tool.Ifc.get())
+        sections.write_results(tool.Ifc.get(), sch, sections_run_api(tool))
+        rows = sch.summary()
+        context.scene.ifclib_duct.summary = json.dumps(rows, ensure_ascii=False)
+        checks = sum(1 for r in sch.runs if r.check)
+        msg = f"{len(sch.runs)} duct run(s)" + (f", {checks} shorter than the minimum insert" if checks else "")
+        self.report({"WARNING"} if checks else {"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class IFCLIB_OT_duct_sections_export(bpy.types.Operator):
+    """Save the sections summary and every duct run as CSV (opens in Excel)"""
+    bl_idname = "ifclib.duct_sections_export"
+    bl_label = "Export CSV"
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default="*.csv", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None
+
+    def invoke(self, context, event):
+        import os
+        tool = _bonsai()
+        path = tool.Ifc.get_path() or "project.ifc"
+        self.filepath = os.path.splitext(path)[0] + "-sections.csv"
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        from .ifclibgen import sections
+        tool = _bonsai()
+        sch = sections.schedule(tool.Ifc.get())
+        sections.write_csv(sch, bpy.path.abspath(self.filepath))
+        self.report({"INFO"}, f"{len(sch.runs)} duct run(s) -> {self.filepath}")
+        return {"FINISHED"}
+
+
+class IFCLIB_PT_duct_sections(bpy.types.Panel):
+    bl_label = "Duct Sections"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "IFC Lib"
+    bl_parent_id = "IFCLIB_PT_ducts"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        import json
+        lay = self.layout
+        p = context.scene.ifclib_duct
+        col = lay.column(align=True)
+        col.prop(p, "std_rect")
+        col.prop(p, "std_round")
+        col.prop(p, "min_insert")
+        lay.operator("ifclib.duct_rules", icon="PROPERTIES")
+        row = lay.row(align=True)
+        row.operator("ifclib.duct_sections", icon="SORTSIZE")
+        row.operator("ifclib.duct_sections_export", icon="EXPORT", text="")
+        try:
+            rows = json.loads(p.summary) if p.summary else []
+        except ValueError:
+            rows = []
+        last = None
+        box = None
+        for system, section, item, length, count in rows:
+            if (system, section) != last:
+                last = (system, section)
+                box = lay.box()
+                box.label(text=f"{system} · {section}", icon="MOD_LENGTH")
+            r = box.row()
+            if item == "Total length":
+                r.label(text=f"Total {length / 1000:.2f} m")
+            elif item == "Connector":
+                r.label(text=f"Connectors: {count}")
+            else:
+                r.label(text=f"{'Standard' if item.startswith('Standard') else 'Insert'} {length:g} mm × {count}")
+
+
 class IFCLIB_PG_duct(bpy.types.PropertyGroup):
     __annotations__ = dict(_size_props("", "Section"))
     __annotations__["material"] = bpy.props.StringProperty(name="Material", default=MATERIAL)
+    __annotations__["std_rect"] = bpy.props.FloatProperty(name="Rect piece", default=1200, min=100,
+                                                          description="Standard length of rectangular pieces, mm")
+    __annotations__["std_round"] = bpy.props.FloatProperty(name="Round piece", default=3000, min=100,
+                                                           description="Standard length of round pieces, mm")
+    __annotations__["min_insert"] = bpy.props.FloatProperty(name="Min insert", default=200, min=0,
+                                                            description="Shortest insert that is made, mm")
+    __annotations__["summary"] = bpy.props.StringProperty(options={"HIDDEN"})
 
 
 class IFCLIB_PT_ducts(bpy.types.Panel):
+    bl_idname = "IFCLIB_PT_ducts"
     bl_label = "Ducts"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -546,7 +689,8 @@ class IFCLIB_PT_ducts(bpy.types.Panel):
 
 
 classes = [IFCLIB_PG_duct, IFCLIB_OT_duct_type, IFCLIB_OT_add_fitting, IFCLIB_OT_fitting_from_selection,
-           IFCLIB_PT_ducts]
+           IFCLIB_OT_duct_rules, IFCLIB_OT_duct_sections, IFCLIB_OT_duct_sections_export,
+           IFCLIB_PT_ducts, IFCLIB_PT_duct_sections]
 
 
 def register():
