@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 
 import ifcopenshell
 import ifcopenshell.api.context
+import ifcopenshell.api.material
+import ifcopenshell.api.style
 import ifcopenshell.api.geometry
 import ifcopenshell.api.project
 import ifcopenshell.api.pset
@@ -155,6 +157,7 @@ class Library:
         self.library = ifcopenshell.api.root.create_entity(f, ifc_class="IfcProjectLibrary", name=name)
         ifcopenshell.api.project.assign_declaration(f, definitions=[self.library], relating_context=self.project)
         self._styles = {}
+        self._materials = {}
         self.types = []
 
     # styles are shared per (template, name)
@@ -168,6 +171,17 @@ class Library:
             st = f.createIfcSurfaceStyle(name, "BOTH", [rendering])
             self._styles[key] = st
         return st
+
+    def material(self, name, rgb=None, transparency=0.0):
+        """IfcMaterial by name, with a surface style when rgb is given."""
+        m = self._materials.get(name)
+        if m is None:
+            m = ifcopenshell.api.material.add_material(self.f, name=name)
+            if rgb is not None:
+                st = self.style(name, rgb, transparency)
+                ifcopenshell.api.style.assign_material_style(self.f, material=m, style=st, context=self.body)
+            self._materials[name] = m
+        return m
 
     def write(self, path):
         if self.types:
@@ -338,10 +352,16 @@ def write_type(lib, pkg, t):
             sp = _snap_part([float(c) for c in p])
             sp.style = default_style
             parts.append(sp)
+    # a material on the type carries the colour: then an element's own style (e.g. a
+    # system colour on its mapped item) can override it, an item style could not
+    mat = ifc.get("material")
+    if mat:
+        m = lib.material(mat["name"], mat.get("rgb"), mat.get("transparency", 0.0))
+        ifcopenshell.api.material.assign_material(f, products=[elem], material=m)
     items = []
     for part in parts:
         s = _faceset(f, part)
-        if part.style:
+        if part.style and not mat:
             sdef = pkg.styles.get(part.style) or {}
             st = lib.style(f"{pkg.manufacturer} {part.style}".strip(), sdef.get("rgb", [0.8, 0.8, 0.8]), sdef.get("transparency", 0.0))
             f.createIfcStyledItem(s, [st], None)

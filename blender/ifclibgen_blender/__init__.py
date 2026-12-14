@@ -7,7 +7,9 @@
   file, same format as the ifclibgen command line), and optionally placed in
   the open project instead of the mesh.
 - Ducts: duct segment types made on the fly by size; fittings (bend,
-  transition, tee, tap, cap) at the cursor or between two selected segments.
+  transition, tee, tap, cap) at the cursor or between two selected segments,
+  silencers; duct sections.
+- Systems: spread a system along port connections, colour by system (IFC styles).
 - Update types from library: changed types are replaced in the project, element
   ports are moved (connections stay), a short report lists what to check.
 
@@ -17,13 +19,13 @@ Needs Bonsai for everything that touches the open IFC project.
 
 import bpy
 
-from . import dock, ducts, mesh_type, props, ui, update_types
+from . import dock, ducts, mesh_type, props, systems_ui, ui, update_types
 
 classes = []
 
 
 def register():
-    classes[:] = props.classes + dock.make_classes() + mesh_type.classes + ui.classes + update_types.classes + ducts.classes
+    classes[:] = props.classes + dock.make_classes() + mesh_type.classes + ui.classes + update_types.classes + ducts.classes + systems_ui.classes
     for c in classes:
         bpy.utils.register_class(c)
     props.register()

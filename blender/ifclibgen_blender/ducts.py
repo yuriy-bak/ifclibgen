@@ -316,6 +316,8 @@ def junction(op, tool, context, main, branch, end_point, mode, collar_mm):
     context.view_layer.update()
     seg_ports = [p for e in affected for p in segment_ports(tool, e)]
     connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
+    from .systems_ui import adopt
+    adopt(tool, [element] + affected)
     return obj, pkg.types[0].name, len(connected)
 
 
@@ -391,6 +393,8 @@ def insert_inline(tool, context, seg, pkg, at_point, anchor="CENTER", offset=0.0
     seg_ports = [p for e in affected for p in segment_ports(tool, e)] + neighbours
     connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
     set_keep(tool, element, "Centre" if abs(shift) > 1e-4 else keep)
+    from .systems_ui import adopt
+    adopt(tool, [element] + affected)
     return obj, len(connected), abs(shift)
 
 
@@ -485,6 +489,8 @@ def resize_inline(tool, context, obj, pkg, keep):
     context.view_layer.update()
     connect_nearest(tool, ports, [q for e in affected for q in segment_ports(tool, e)])
     set_keep(tool, element, keep)
+    from .systems_ui import adopt
+    adopt(tool, [element] + affected)  # new geometry: put the system colour back
     return keep
 
 
@@ -706,6 +712,7 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
             self.report({"ERROR"}, "Select two duct segments")
             return {"CANCELLED"}
         kind, a, b, end_point = classify(*segs)
+        before = set(tool.Ifc.get().by_type("IfcDuctFitting"))
         try:
             if kind == "bend":
                 w = max(a.section.width, a.section.height) / 1000
@@ -717,6 +724,9 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
                 bpy.ops.bim.mep_add_transition(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
                                                start_length=self.collar, end_length=self.collar)
                 self.report({"INFO"}, "Transition added (Bonsai Add Transition)")
+            if kind in ("bend", "transition"):
+                from .systems_ui import adopt
+                adopt(tool, list(set(tool.Ifc.get().by_type("IfcDuctFitting")) - before) + [a.element, b.element])
             else:
                 obj, name, n = junction(self, tool, context, a, b, end_point, self.junction, self.collar * 1000)
                 self.report({"INFO"}, f"{name}: {n} port(s) connected")
