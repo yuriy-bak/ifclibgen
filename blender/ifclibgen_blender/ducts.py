@@ -356,18 +356,39 @@ def insert_inline(tool, context, seg, pkg, at_point, anchor="CENTER", offset=0.0
         if flip:
             sides.reverse()
         tc = sides[0]
-    if tc - total / 2 < TOL or tc + total / 2 > seg.length - TOL:
-        raise ValueError(f"{td.name} ({total * 1000:g} mm) does not fit there: move the 3D cursor along the duct")
+    lo, hi = total / 2, seg.length - total / 2
+    if seg.length < total + TOL:
+        raise ValueError(f"{td.name} ({total * 1000:g} mm) is longer than the duct ({seg.length * 1000:.0f} mm)")
+    shift = min(max(tc, lo), hi) - tc  # past an end of the duct: slide it back on
+    tc += shift
+    # closer than TOL to an end: put it right at that end, no stub of duct left there
+    at_end = "start" if tc - lo < TOL else "end" if hi - tc < TOL else None
+    if at_end:
+        shift += (lo if at_end == "start" else hi) - tc
+        tc = lo if at_end == "start" else hi
     foot = seg.start + seg.dir * tc
     ftype, _ = ensure_fitting_type(tool, pkg)
     matrix = frame_matrix(foot - seg.dir * (total / 2), seg.dir, seg.x)
     world = {p["name"]: matrix @ (Vector(p["at"]) / 1000) for p in td.ports}
-    affected = split_around(tool, seg, foot, world["Inlet"], world["Outlet"])
+    if at_end:
+        # the duct end it replaces: whatever was connected there goes to the silencer
+        end_pt = seg.start if at_end == "start" else seg.end
+        neighbours = []
+        for port in segment_ports(tool, seg.element):
+            c = tool.System.get_connected_port(port)
+            if c is not None and (port_world(tool, port) - end_pt).length < TOL:
+                tool.Ifc.run("system.disconnect_port", port=port)
+                neighbours.append(c)
+        trim_to(tool, seg, end_pt, world["Outlet"] if at_end == "start" else world["Inlet"])
+        affected = [seg.element]
+    else:
+        neighbours = []
+        affected = split_around(tool, seg, foot, world["Inlet"], world["Outlet"])
     obj, element = place_fitting(tool, context, ftype, matrix)
     context.view_layer.update()
-    seg_ports = [p for e in affected for p in segment_ports(tool, e)]
+    seg_ports = [p for e in affected for p in segment_ports(tool, e)] + neighbours
     connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
-    return obj, len(connected)
+    return obj, len(connected), abs(shift)
 
 
 def _perp_in(seg, z):
@@ -624,12 +645,16 @@ both halves are trimmed and connected by ports"""
         seg = segs[0]
         try:
             pkg = silencer_package(self, seg.section)
-            obj, n = insert_inline(tool, context, seg, pkg, context.scene.cursor.location.copy(),
-                                   self.anchor, self.offset, self.flip)
+            obj, n, shift = insert_inline(tool, context, seg, pkg, context.scene.cursor.location.copy(),
+                                          self.anchor, self.offset, self.flip)
         except Exception as e:
             self.report({"ERROR"}, f"{type(e).__name__}: {e}" if not isinstance(e, ValueError) else str(e))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"{pkg.types[0].name}: {n} port(s) connected")
+        if shift > 1e-4:
+            self.report({"WARNING"}, f"{pkg.types[0].name}: did not fit at the cursor, moved {shift * 1000:.0f} mm "
+                                     f"along the duct; {n} port(s) connected")
+        else:
+            self.report({"INFO"}, f"{pkg.types[0].name}: {n} port(s) connected")
         return {"FINISHED"}
 
 
