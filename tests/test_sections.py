@@ -22,3 +22,15 @@ def test_split_round_and_text():
     n, inserts, _ = split(6100, 3000, 200)
     assert (n, inserts) == (1, [1600, 1500])
     assert split_text(n, inserts, 3000) == "1 × 3000 + 1600 + 1500"
+
+
+def test_silencers_listed():
+    import ifcopenshell.api
+    from ifclibgen import fittings as F
+    from ifclibgen.sections import schedule
+    f, t = F.library(F.silencer(F.Section.round(160), 900))
+    for _ in range(2):
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcDuctSilencer")
+        ifcopenshell.api.run("type.assign_type", f, related_objects=[el], relating_type=t)
+    rows = schedule(f).summary()
+    assert ["(no system)", "Ø160", "Silencer", 900.0, 2] in rows

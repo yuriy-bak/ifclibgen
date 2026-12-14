@@ -149,7 +149,7 @@ def place_fitting(tool, context, fitting_type, matrix):
     bpy.ops.bim.add_occurrence(relating_type_id=fitting_type.id())
     obj = context.active_object
     element = tool.Ifc.get_entity(obj) if obj else None
-    if element is None or not element.is_a("IfcDuctFitting"):
+    if element is None or not element.is_a("IfcDistributionFlowElement"):
         raise RuntimeError("Bonsai did not create the fitting occurrence")
     obj.matrix_world = matrix
     context.view_layer.update()
@@ -311,32 +311,51 @@ def junction(op, tool, context, main, branch, end_point, mode, collar_mm):
     trim_to(tool, branch, end_point, world["Branch"])
     affected = [branch.element]
     if mode == "TEE":
-        from bonsai.bim.module.model.mep import split_mep_segment
-        lm = td.params["MainLength"] / 1000
-        inlet, outlet = world["Inlet"], world["Outlet"]
-        # split the main at the tee centre, then pull both halves back to the tee ends
-        cut = (foot - main.start).dot(main.dir)
-        new_obj = split_mep_segment(main.obj, cut)
-        if new_obj is None:
-            raise ValueError("the tee does not fit on the main")
-        first = Seg(tool, main.obj)
-        second = Seg(tool, new_obj)
-        a_end, b_end = (inlet, outlet) if (inlet - main.start).length < (outlet - main.start).length else (outlet, inlet)
-        for s, target in ((first, a_end), (second, b_end)):
-            p = foot  # the cut point is the end of each half that faces the tee
-            for port in segment_ports(tool, s.element):
-                c = tool.System.get_connected_port(port)
-                if c is not None and c in segment_ports(tool, (second if s is first else first).element):
-                    tool.Ifc.run("system.disconnect_port", port=port)
-            trim_to(tool, s, p, target)
-            affected.append(s.element)
-        if lm <= 0:
-            raise ValueError("bad tee length")
+        affected += split_around(tool, main, foot, world["Inlet"], world["Outlet"])
     obj, element = place_fitting(tool, context, ftype, matrix)
     context.view_layer.update()
     seg_ports = [p for e in affected for p in segment_ports(tool, e)]
     connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
     return obj, pkg.types[0].name, len(connected)
+
+
+def split_around(tool, seg, cut_point, inlet, outlet):
+    """Split seg at cut_point and pull the two halves back to the fitting's inlet and
+    outlet (world points on the axis). Returns the elements of both halves."""
+    from bonsai.bim.module.model.mep import split_mep_segment
+    cut = (cut_point - seg.start).dot(seg.dir)
+    new_obj = split_mep_segment(seg.obj, cut)
+    if new_obj is None:
+        raise ValueError("the fitting does not fit on the segment")
+    first, second = Seg(tool, seg.obj), Seg(tool, new_obj)
+    a_end, b_end = (inlet, outlet) if (inlet - seg.start).length < (outlet - seg.start).length else (outlet, inlet)
+    out = []
+    for s, other, target in ((first, second, a_end), (second, first, b_end)):
+        for port in segment_ports(tool, s.element):
+            c = tool.System.get_connected_port(port)
+            if c is not None and c in segment_ports(tool, other.element):
+                tool.Ifc.run("system.disconnect_port", port=port)
+        trim_to(tool, s, cut_point, target)
+        out.append(s.element)
+    return out
+
+
+def insert_inline(tool, context, seg, pkg, at_point):
+    """Put an in-line product (silencer) into seg, centred at at_point's projection on the axis."""
+    td = pkg.types[0]
+    total = td.params["TotalLength"] / 1000
+    t, foot, _ = seg.project(at_point)
+    if t - total / 2 < TOL or t + total / 2 > seg.length - TOL:
+        raise ValueError(f"{td.name} ({total * 1000:g} mm) does not fit there: move the 3D cursor along the duct")
+    ftype, _ = ensure_fitting_type(tool, pkg)
+    matrix = frame_matrix(foot - seg.dir * (total / 2), seg.dir, seg.x)
+    world = {p["name"]: matrix @ (Vector(p["at"]) / 1000) for p in td.ports}
+    affected = split_around(tool, seg, foot, world["Inlet"], world["Outlet"])
+    obj, element = place_fitting(tool, context, ftype, matrix)
+    context.view_layer.update()
+    seg_ports = [p for e in affected for p in segment_ports(tool, e)]
+    connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
+    return obj, len(connected)
 
 
 def _perp_in(seg, z):
@@ -382,7 +401,37 @@ KIND_ITEMS = [
     ("TEE", "Tee", "Main with a branch"),
     ("TAP", "Tap", "Branch into a whole main"),
     ("CAP", "Cap", "End cap"),
+    ("SILENCER", "Silencer", "Silencer: body between two connections"),
 ]
+LENGTH_ITEMS = [("600", "600", ""), ("900", "900", ""), ("1200", "1200", ""), ("CUSTOM", "Custom", "")]
+
+
+def _silencer_props():
+    return {
+        "sil_length": bpy.props.EnumProperty(name="Length", items=LENGTH_ITEMS, default="900",
+                                             description="Silencer body length, mm"),
+        "sil_custom": bpy.props.FloatProperty(name="Custom Length", default=1000, min=50, description="mm"),
+        "sil_body": bpy.props.StringProperty(
+            name="Body", default="",
+            description="Body size: empty = auto (round: Ø + 100, rect: as the duct), or Ø / WxH in mm"),
+    }
+
+
+def silencer_package(props, section):
+    from .ifclibgen import fittings
+    length = props.sil_custom if props.sil_length == "CUSTOM" else float(props.sil_length)
+    body = props.sil_body.strip() or None
+    if body is not None and section.shape == "round":
+        body = float(body.lstrip("ØøDd").replace(",", "."))
+    return fittings.silencer(section, length, body)
+
+
+def draw_silencer(lay, props):
+    row = lay.row(align=True)
+    row.prop(props, "sil_length", expand=True)
+    if props.sil_length == "CUSTOM":
+        lay.prop(props, "sil_custom")
+    lay.prop(props, "sil_body")
 SHAPE_ITEMS = [("RECT", "Rect", "Rectangular W x H"), ("ROUND", "Round", "Round D")]
 
 
@@ -396,9 +445,9 @@ def _size_props(prefix, label, w=250.0, h=300.0, d=160.0):
 
 
 class IFCLIB_OT_add_fitting(bpy.types.Operator):
-    """Add a duct fitting with these sizes at the 3D cursor (inlet at the cursor, along the cursor's X)"""
+    """Add a fitting or silencer of any size at the 3D cursor (inlet at the cursor, along the cursor's X), not joined to anything"""
     bl_idname = "ifclib.add_fitting"
-    bl_label = "Add Fitting at Cursor"
+    bl_label = "Add at 3D Cursor"
     bl_options = {"REGISTER", "UNDO"}
 
     kind: bpy.props.EnumProperty(name="Kind", items=KIND_ITEMS)
@@ -410,6 +459,7 @@ class IFCLIB_OT_add_fitting(bpy.types.Operator):
     offset_h: bpy.props.FloatProperty(name="Offset H", default=0, description="Outlet offset along the height, mm")
     __annotations__.update(_size_props("a_", "Inlet / Main"))
     __annotations__.update(_size_props("b_", "Outlet / Branch", 250, 250, 160))
+    __annotations__.update(_silencer_props())
 
     @classmethod
     def poll(cls, context):
@@ -429,6 +479,8 @@ class IFCLIB_OT_add_fitting(bpy.types.Operator):
         if self.kind == "BEND":
             lay.prop(self, "radius")
             lay.prop(self, "up")
+        if self.kind == "SILENCER":
+            draw_silencer(lay, self)
         if self.kind == "TRANSITION":
             lay.prop(self, "length")
             row = lay.row(align=True)
@@ -446,6 +498,8 @@ class IFCLIB_OT_add_fitting(bpy.types.Operator):
             return fittings.tee(a, b, min(self.angle, 90))
         if self.kind == "TAP":
             return fittings.tap(a, b, self.angle)
+        if self.kind == "SILENCER":
+            return silencer_package(self, a)
         return fittings.cap(a)
 
     def execute(self, context):
@@ -476,7 +530,7 @@ class IFCLIB_OT_fitting_from_selection(bpy.types.Operator):
     """Join two selected duct segments with the fitting their position calls for:
 bend (ends at an angle), transition (in line), tee or tap (end of one on the side of the other)"""
     bl_idname = "ifclib.fitting_from_selection"
-    bl_label = "Insert Fitting"
+    bl_label = "Join 2 Segments"
     bl_options = {"REGISTER", "UNDO"}
 
     junction: bpy.props.EnumProperty(
@@ -515,6 +569,38 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
         except Exception as e:
             self.report({"ERROR"}, f"{type(e).__name__}: {e}")
             return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class IFCLIB_OT_insert_silencer(bpy.types.Operator):
+    """Cut the selected duct segment and put a silencer of its size there, centred at the 3D cursor;
+both halves are trimmed and connected by ports"""
+    bl_idname = "ifclib.insert_silencer"
+    bl_label = "Insert Silencer"
+    bl_options = {"REGISTER", "UNDO"}
+    __annotations__ = _silencer_props()
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None and len(context.selected_objects) == 1
+
+    def draw(self, context):
+        draw_silencer(self.layout, self)
+
+    def execute(self, context):
+        tool = _bonsai()
+        segs = segments(tool, context.selected_objects)
+        if len(segs) != 1:
+            self.report({"ERROR"}, "Select one duct segment")
+            return {"CANCELLED"}
+        seg = segs[0]
+        try:
+            pkg = silencer_package(self, seg.section)
+            obj, n = insert_inline(tool, context, seg, pkg, context.scene.cursor.location.copy())
+        except Exception as e:
+            self.report({"ERROR"}, f"{type(e).__name__}: {e}" if not isinstance(e, ValueError) else str(e))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{pkg.types[0].name}: {n} port(s) connected")
         return {"FINISHED"}
 
 
@@ -618,7 +704,7 @@ class IFCLIB_PT_duct_sections(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "IFC Lib"
-    bl_parent_id = "IFCLIB_PT_ducts"
+    bl_parent_id = "IFCLIB_PT_main"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
@@ -649,6 +735,8 @@ class IFCLIB_PT_duct_sections(bpy.types.Panel):
                 r.label(text=f"Total {length / 1000:.2f} m")
             elif item == "Connector":
                 r.label(text=f"Connectors: {count}")
+            elif item == "Silencer":
+                r.label(text=f"Silencer L{length:g} × {count}" if length != "" else f"Silencer × {count}")
             else:
                 r.label(text=f"{'Standard' if item.startswith('Standard') else 'Insert'} {length:g} mm × {count}")
 
@@ -683,14 +771,44 @@ class IFCLIB_PT_ducts(bpy.types.Panel):
         draw_size(lay, p, "")
         lay.prop(p, "material")
         lay.operator("ifclib.duct_type", icon="MOD_LENGTH")
-        lay.separator()
-        lay.operator("ifclib.fitting_from_selection", icon="AUTOMERGE_ON")
-        lay.operator("ifclib.add_fitting", icon="PIVOT_CURSOR")
+        hint(lay, "then draw with Shift+A")
+
+
+def hint(lay, text):
+    row = lay.row()
+    row.scale_y = 0.7
+    row.label(text=text)
+
+
+class IFCLIB_PT_duct_fittings(bpy.types.Panel):
+    bl_idname = "IFCLIB_PT_duct_fittings"
+    bl_label = "Fittings & Silencers"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "IFC Lib"
+    bl_parent_id = "IFCLIB_PT_main"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        lay = self.layout
+        if _bonsai() is None:
+            lay.label(text="Open an IFC project in Bonsai", icon="INFO")
+            return
+        box = lay.box()
+        box.label(text="Two selected segments", icon="RESTRICT_SELECT_OFF")
+        box.operator("ifclib.fitting_from_selection", icon="AUTOMERGE_ON")
+        hint(box, "bend, transition, tee or tap")
+        box = lay.box()
+        box.label(text="One segment + 3D cursor", icon="PIVOT_CURSOR")
+        box.operator("ifclib.insert_silencer", icon="MOD_PHYSICS")
+        box = lay.box()
+        box.label(text="Free, any size", icon="ORIENTATION_CURSOR")
+        box.operator("ifclib.add_fitting", icon="ADD")
 
 
 classes = [IFCLIB_PG_duct, IFCLIB_OT_duct_type, IFCLIB_OT_add_fitting, IFCLIB_OT_fitting_from_selection,
-           IFCLIB_OT_duct_rules, IFCLIB_OT_duct_sections, IFCLIB_OT_duct_sections_export,
-           IFCLIB_PT_ducts, IFCLIB_PT_duct_sections]
+           IFCLIB_OT_insert_silencer, IFCLIB_OT_duct_rules, IFCLIB_OT_duct_sections,
+           IFCLIB_OT_duct_sections_export, IFCLIB_PT_ducts, IFCLIB_PT_duct_fittings, IFCLIB_PT_duct_sections]
 
 
 def register():

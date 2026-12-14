@@ -13,7 +13,9 @@ the defaults below (rectangular 1200/200 mm, round 3000/200 mm).
 
 Connectors: one between neighbouring pieces of a run, plus one per connection
 of two duct elements by ports (segment-segment, segment-fitting,
-fitting-fitting). They are counted by the size of the duct they join.
+fitting-fitting, silencers too). They are counted by the size of the duct they join.
+
+Silencers are listed apart, by system and type (one row per size and length).
 
 Everything is in millimetres. Works on any IFC file, no Blender needed.
 """
@@ -151,6 +153,7 @@ class Run:
 class Schedule:
     runs: list = field(default_factory=list)
     connectors: dict = field(default_factory=lambda: defaultdict(int))  # (system, section) -> count
+    silencers: dict = field(default_factory=lambda: defaultdict(int))  # (system, section, length) -> count
 
     def summary(self):
         """Rows: system, section, item, length mm, count (pieces and connectors)."""
@@ -170,13 +173,30 @@ class Schedule:
             rows.append([system, section, "Connector", "", n])
         for (system, section), total in totals.items():
             rows.append([system, section, "Total length", round(total, 1), ""])
-        order = {"Standard section": 0, "Insert": 1, "Connector": 2, "Total length": 3}
+        for (system, section, length), n in self.silencers.items():
+            rows.append([system, section, "Silencer", length, n])
+        order = {"Standard section": 0, "Insert": 1, "Connector": 2, "Total length": 3, "Silencer": 4}
         rows.sort(key=lambda r: (r[0], r[1], order[r[2]], -(r[3] or 0) if r[3] != "" else 0))
         return rows
 
 
 def is_duct(element):
-    return element.is_a("IfcDuctSegment") or element.is_a("IfcDuctFitting")
+    return element.is_a("IfcDuctSegment") or element.is_a("IfcDuctFitting") or element.is_a("IfcDuctSilencer")
+
+
+def silencer_size(el, k):
+    """(section label, body length mm) of a silencer: from its type's ifclibgen params
+    (LibGen pset) when there, else from the port sizes and the type name."""
+    t = ifcopenshell.util.element.get_type(el)
+    label, length = "?", ""
+    name = (t.Name if t else el.Name) or ""
+    for word in name.split():
+        if word.startswith("L") and word[1:].replace(".", "").isdigit():
+            length = float(word[1:])
+        elif word.startswith("Ø") or ("x" in word and word.replace("x", "").replace(".", "").isdigit()):
+            if label == "?":
+                label = word
+    return label, length
 
 
 def schedule(f):
@@ -196,6 +216,9 @@ def schedule(f):
         joints = n + len(inserts) - 1
         if joints > 0:
             sch.connectors[(sys_name, label)] += joints
+    for el in f.by_type("IfcDuctSilencer"):
+        label, length = silencer_size(el, k)
+        sch.silencers[(system_name(el), label, length)] += 1
     seen = set()
     for rel in f.by_type("IfcRelConnectsPorts"):
         a = ifcopenshell.util.system.get_port_element(rel.RelatingPort)

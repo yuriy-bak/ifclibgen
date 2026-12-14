@@ -25,6 +25,9 @@ CASES = [
     (F.tee, dict(main=F.Section.rect(400, 250), branch=F.Section.rect(250, 250), angle=45)),
     (F.tap, dict(main=F.Section.round(315), branch=F.Section.round(160))),
     (F.cap, dict(section=F.Section.rect(250, 300))),
+    (F.silencer, dict(section=F.Section.round(160), length=900)),
+    (F.silencer, dict(section=F.Section.rect(550, 400), length=1200)),
+    (F.silencer, dict(section=F.Section.rect(250, 300), length=600, body="500x400")),
 ]
 
 
@@ -52,3 +55,17 @@ def test_parse_section():
     assert F.parse_section("250x300") == F.Section.rect(250, 300)
     assert F.parse_section("Ø160") == F.Section.round(160)
     assert F.parse_section("160") == F.Section.round(160)
+
+
+def test_silencer_defaults():
+    t = F.silencer(F.Section.round(160)).types[0]
+    assert t.name == "Duct Silencer Ø160 L900"
+    assert t.params["BodyWidth"] == 260 and t.params["TotalLength"] == 1000
+    r = F.silencer(F.Section.rect(500, 400), 600)
+    assert r.ifc["class"] == "IfcDuctSilencerType" and r.ifc["predefined"] == "RECTANGULAR"
+    assert r.types[0].params["TotalLength"] == 600  # body = connection: no collars
+    assert [p["at"][0] for p in r.types[0].ports] == [0, 600]
+    with pytest.raises(ValueError):
+        F.silencer(F.Section.rect(500, 400), body="400x400")
+    assert F.kwargs(["section=250x300", "body=500x400"])["body"] == F.Section.rect(500, 400)
+    assert F.kwargs(["section=160", "body=300"])["body"] == 300.0

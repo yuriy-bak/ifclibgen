@@ -1,4 +1,4 @@
-"""Parametric duct fittings: bend, transition, tee, tap, end cap.
+"""Parametric duct fittings: bend, transition, tee, tap, end cap, and silencers.
 
 Each function returns a Package with one TypeDef (geometry already meshed,
 ports placed), ready for core.write_type. The same parameters always give the
@@ -176,9 +176,9 @@ def _turn_up(td):
     return td
 
 
-def _package(name, predefined, td, element_type=""):
+def _package(name, predefined, td, element_type="", ifc_class=IFC_CLASS):
     td.name = name
-    return Package(SOURCE, {"class": IFC_CLASS, "predefined": predefined, "element_type": element_type},
+    return Package(SOURCE, {"class": ifc_class, "predefined": predefined, "element_type": element_type},
                    "", "duct-fittings", dict(STYLES), [td])
 
 
@@ -301,6 +301,51 @@ def cap(section, length=30.0, chord=None):
     return _package(f"Duct Cap {section.label()}", "OBSTRUCTION", td, "Cap")
 
 
+SILENCER_CLASS = "IfcDuctSilencerType"
+SILENCER_LENGTHS = (600.0, 900.0, 1200.0)
+SILENCER_CASING = 100.0  # round body: outer Ø = connection Ø + this, mm
+
+
+def silencer(section, length=900.0, body=None, collar=None, chord=None):
+    """Silencer: a body of `length` mm between two connection collars, inlet port at
+    the origin, flow along +X. Round: body = Ø + 100 by default (body=Ø or a
+    number). Rect: body = the connection section by default (body=WxH), no collar
+    unless the body is larger. The connection is the duct size; other duct sizes
+    join through transitions."""
+    length = float(length)
+    if length <= 0:
+        raise ValueError("silencer length must be positive")
+    if body is None or body == 0:
+        body = Section.round(section.d + SILENCER_CASING) if section.shape == "round" else section
+    elif not isinstance(body, Section):
+        body = Section.round(float(body)) if section.shape == "round" else parse_section(str(body))
+    if body.width < section.width - 1e-6 or body.height < section.height - 1e-6:
+        raise ValueError("the silencer body is smaller than its connection")
+    same = body == section
+    collar = float(collar) if collar is not None else (0.0 if same else COLLAR)
+    x = 0.0
+    parts = []
+    if collar > 0:
+        parts.append(straight(section, (0, 0, 0), (1, 0, 0), (0, 1, 0), collar, chord))
+    parts.append(straight(body, (collar, 0, 0), (1, 0, 0), (0, 1, 0), length, chord))
+    x = collar + length
+    if collar > 0:
+        parts.append(straight(section, (x, 0, 0), (1, 0, 0), (0, 1, 0), collar, chord))
+    total = length + 2 * collar
+    ports = [section.port("Inlet", (0, 0, 0), (-1, 0, 0), (0, 1, 0)),
+             section.port("Outlet", (total, 0, 0), (1, 0, 0), (0, 1, 0))]
+    name = f"Duct Silencer {section.label()} L{_n(length)}"
+    if not same and not (section.shape == "round" and body.d == section.d + SILENCER_CASING):
+        name += f" body {body.label()}"
+    if collar != (0.0 if same else COLLAR):
+        name += f" C{_n(collar)}"
+    td = TypeDef("", parts, ports=ports, insertion="центр входа, поток по +X",
+                 params={"Length": length, "TotalLength": total, "Collar": collar,
+                         "BodyWidth": body.width, "BodyHeight": body.height})
+    predefined = "ROUND" if section.shape == "round" else "RECTANGULAR"
+    return _package(name, predefined, td, ifc_class=SILENCER_CLASS)
+
+
 SECTION_ARGS = ("section", "inlet", "outlet", "main", "branch")
 
 
@@ -309,7 +354,7 @@ def kwargs(items):
     out = {}
     for it in items:
         k, _, v = it.partition("=")
-        if k in SECTION_ARGS:
+        if k in SECTION_ARGS or (k == "body" and not v.replace(".", "").replace(",", "").isdigit()):
             out[k] = parse_section(v)
         elif k == "plane":
             out[k] = v
@@ -318,7 +363,7 @@ def kwargs(items):
     return out
 
 
-KINDS = {"bend": bend, "transition": transition, "tee": tee, "tap": tap, "cap": cap}
+KINDS = {"bend": bend, "transition": transition, "tee": tee, "tap": tap, "cap": cap, "silencer": silencer}
 
 
 def library(pkg, name="Duct fittings"):
