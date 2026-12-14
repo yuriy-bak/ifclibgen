@@ -104,16 +104,102 @@ def ensure_segment_type(tool, sec, material_name=MATERIAL):
 
 def make_active_type(tool, element):
     props = tool.Model.get_model_props()
+    cls = element.is_a()
     try:
-        props.ifc_class = SEGMENT_CLASS
+        props.ifc_class = cls
         props.relating_type_id = str(element.id())
     except TypeError:
         # the enum items are cached: refresh Bonsai's authoring data and retry
         from bonsai.bim.module.model.data import AuthoringData
         AuthoringData.load()
-        props.ifc_class = SEGMENT_CLASS
+        props.ifc_class = cls
         AuthoringData.load()
         props.relating_type_id = str(element.id())
+
+
+# --------------------------------------------------------------------------
+# pipes and cable trays: the same chain (type -> profile set -> profile + material)
+
+# steel pipes, DN -> (outer Ø, wall) mm
+PIPE_DN = {15: (21.3, 2.0), 20: (26.9, 2.3), 25: (33.7, 2.6), 32: (42.4, 2.6), 40: (48.3, 2.6),
+           50: (60.3, 3.2), 65: (76.1, 3.2), 80: (88.9, 3.2), 100: (114.3, 3.6), 125: (139.7, 4.0),
+           150: (168.3, 4.5)}
+PIPE_MATERIAL = "Steel"
+TRAY_MATERIAL = "Galvanised Steel"
+
+
+def _profile_set_profile(t):
+    import ifcopenshell.util.element
+    m = ifcopenshell.util.element.get_material(t)
+    if not m or not m.is_a("IfcMaterialProfileSet") or len(m.MaterialProfiles or []) != 1:
+        return None
+    return m.MaterialProfiles[0].Profile
+
+
+def _new_segment_type(tool, ifc_class, predefined, name, profile, material_name, category="steel"):
+    """A segment type with a one-profile material profile set."""
+    import bonsai.core.root
+    import ifcopenshell.api.material
+    ifc = tool.Ifc.get()
+    obj = bpy.data.objects.new(name, None)
+    element = bonsai.core.root.assign_class(
+        tool.Ifc, tool.Collector, tool.Root, obj=obj, ifc_class=ifc_class,
+        predefined_type=predefined, should_add_representation=False)
+    element.Name = name
+    material = next((m for m in ifc.by_type("IfcMaterial") if m.Name == material_name), None)
+    if material is None:
+        material = ifcopenshell.api.material.add_material(ifc, name=material_name, category=category)
+    rel = ifcopenshell.api.material.assign_material(ifc, products=[element], type="IfcMaterialProfileSet")
+    profile_set = rel.RelatingMaterial
+    profile_set.Name = name
+    mp = ifcopenshell.api.material.add_profile(ifc, profile_set=profile_set, material=material)
+    ifcopenshell.api.material.assign_profile(ifc, material_profile=mp, profile=profile)
+    return element
+
+
+def ensure_pipe_type(tool, d, wall, label=None, material_name=PIPE_MATERIAL):
+    """Existing IfcPipeSegmentType with outer Ø d (mm), or a new one with a hollow round profile."""
+    ifc = tool.Ifc.get()
+    mm = _scale(ifc) * 1000
+    for t in ifc.by_type("IfcPipeSegmentType"):
+        p = _profile_set_profile(t)
+        if p is None or not p.is_a("IfcCircleProfileDef") or abs(p.Radius * 2 * mm - d) > 0.05:
+            continue
+        if p.is_a("IfcCircleHollowProfileDef") and abs(p.WallThickness * mm - wall) > 0.05:
+            continue
+        return t, False
+    k = 1 / mm
+    std = label and PIPE_DN.get(int(label[2:]), (0, 0))[1] == wall
+    name = f"Pipe {label}" if std else (f"Pipe {label} x{wall:g}" if label else f"Pipe Ø{d:g}x{wall:g}")
+    profile = ifc.create_entity("IfcCircleHollowProfileDef", ProfileName=f"{label + ' ' if label else ''}{d:g}x{wall:g}",
+                                ProfileType="AREA", Radius=d / 2 * k, WallThickness=wall * k)
+    return _new_segment_type(tool, "IfcPipeSegmentType", "RIGIDSEGMENT", name, profile, material_name), True
+
+
+def ensure_tray_type(tool, w, h, t_mm=1.0, material_name=TRAY_MATERIAL):
+    """Existing IfcCableCarrierSegmentType W×H (mm), or a new open-top U tray."""
+    ifc = tool.Ifc.get()
+    mm = _scale(ifc) * 1000
+    for t in ifc.by_type("IfcCableCarrierSegmentType"):
+        p = _profile_set_profile(t)
+        if p is None:
+            continue
+        if p.is_a("IfcUShapeProfileDef"):
+            pw, ph = p.Depth * mm, p.FlangeWidth * mm
+        elif p.is_a("IfcRectangleProfileDef"):
+            pw, ph = p.XDim * mm, p.YDim * mm
+        else:
+            continue
+        if abs(pw - w) < 0.05 and abs(ph - h) < 0.05:
+            return t, False
+    k = 1 / mm
+    name = f"Cable Tray {w:g}x{h:g}"
+    # U on its back: the web is the bottom (width), the flanges are the sides (height), open upwards
+    pos = ifc.create_entity("IfcAxis2Placement2D", ifc.create_entity("IfcCartesianPoint", (0.0, 0.0)),
+                            ifc.create_entity("IfcDirection", (0.0, 1.0)))
+    profile = ifc.create_entity("IfcUShapeProfileDef", ProfileType="AREA", ProfileName=name, Position=pos,
+                                Depth=w * k, FlangeWidth=h * k, WebThickness=t_mm * k, FlangeThickness=t_mm * k)
+    return _new_segment_type(tool, "IfcCableCarrierSegmentType", "CABLETRAYSEGMENT", name, profile, material_name), True
 
 
 # --------------------------------------------------------------------------
@@ -513,9 +599,9 @@ def _section(props, prefix=""):
 
 
 class IFCLIB_OT_duct_type(bpy.types.Operator):
-    """Find or create the duct segment type of this size and make it the active type: then draw with Shift+A"""
+    """Find or create the duct, pipe or cable tray type of this size and make it the active type: then draw with Shift+A"""
     bl_idname = "ifclib.duct_type"
-    bl_label = "Use Duct Type"
+    bl_label = "Use Type"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -524,8 +610,18 @@ class IFCLIB_OT_duct_type(bpy.types.Operator):
 
     def execute(self, context):
         tool = _bonsai()
-        sec = _section(context.scene.ifclib_duct)
-        element, created = ensure_segment_type(tool, sec, context.scene.ifclib_duct.material or MATERIAL)
+        p = context.scene.ifclib_duct
+        if p.kind == "PIPE":
+            if p.dn == "CUSTOM":
+                element, created = ensure_pipe_type(tool, p.pipe_d, p.pipe_wall, None, p.material or PIPE_MATERIAL)
+            else:
+                d, wall = PIPE_DN[int(p.dn)]
+                element, created = ensure_pipe_type(tool, d, p.pipe_wall if p.pipe_wall_set else wall,
+                                                    f"DN{p.dn}", p.material or PIPE_MATERIAL)
+        elif p.kind == "TRAY":
+            element, created = ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
+        else:
+            element, created = ensure_segment_type(tool, _section(p), p.material or MATERIAL)
         make_active_type(tool, element)
         self.report({"INFO"}, f"{element.Name} {'created' if created else 'found'} and active: draw with Shift+A")
         return {"FINISHED"}
@@ -974,8 +1070,34 @@ class IFCLIB_PT_duct_sections(bpy.types.Panel):
                 r.label(text=f"{'Standard' if item.startswith('Standard') else 'Insert'} {length:g} mm × {count}")
 
 
+def _kind_update(self, context):
+    self.material = {"PIPE": PIPE_MATERIAL, "TRAY": TRAY_MATERIAL}.get(self.kind, MATERIAL)
+
+
+def _dn_update(self, context):
+    if self.dn != "CUSTOM":
+        self.pipe_d, wall = PIPE_DN[int(self.dn)]
+        if not self.pipe_wall_set:
+            self.pipe_wall = wall
+
+
 class IFCLIB_PG_duct(bpy.types.PropertyGroup):
     __annotations__ = dict(_size_props("", "Section"))
+    __annotations__["kind"] = bpy.props.EnumProperty(
+        name="Kind", update=_kind_update,
+        items=[("DUCT", "Duct", "Duct segment type (IfcDuctSegmentType)"),
+               ("PIPE", "Pipe", "Pipe segment type (IfcPipeSegmentType), hollow round profile"),
+               ("TRAY", "Tray", "Cable tray type (IfcCableCarrierSegmentType), U profile open at the top")])
+    __annotations__["dn"] = bpy.props.EnumProperty(
+        name="DN", default="25", update=_dn_update,
+        items=[(str(k), f"DN{k}", f"Ø{v[0]:g} × {v[1]:g}") for k, v in PIPE_DN.items()] + [("CUSTOM", "Ø × wall", "")])
+    __annotations__["pipe_d"] = bpy.props.FloatProperty(name="Ø", default=33.7, min=5, description="Outer diameter, mm")
+    __annotations__["pipe_wall"] = bpy.props.FloatProperty(name="Wall", default=2.6, min=0.1, description="Wall thickness, mm")
+    __annotations__["pipe_wall_set"] = bpy.props.BoolProperty(
+        name="Own wall", description="Use this wall thickness instead of the standard one for the DN")
+    __annotations__["tray_w"] = bpy.props.FloatProperty(name="W", default=200, min=10, description="Tray width, mm")
+    __annotations__["tray_h"] = bpy.props.FloatProperty(name="H", default=40, min=5, description="Tray side height, mm")
+    __annotations__["tray_t"] = bpy.props.FloatProperty(name="t", default=1, min=0.1, description="Sheet thickness, mm")
     __annotations__["material"] = bpy.props.StringProperty(name="Material", default=MATERIAL)
     __annotations__["std_rect"] = bpy.props.FloatProperty(name="Rect piece", default=1200, min=100,
                                                           description="Standard length of rectangular pieces, mm")
@@ -990,7 +1112,7 @@ class IFCLIB_PG_duct(bpy.types.PropertyGroup):
 
 class IFCLIB_PT_ducts(bpy.types.Panel):
     bl_idname = "IFCLIB_PT_ducts"
-    bl_label = "Ducts"
+    bl_label = "Ducts, Pipes, Trays"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "IFC Lib"
@@ -1003,7 +1125,27 @@ class IFCLIB_PT_ducts(bpy.types.Panel):
             lay.label(text="Open an IFC project in Bonsai", icon="INFO")
             return
         p = context.scene.ifclib_duct
-        draw_size(lay, p, "")
+        lay.row().prop(p, "kind", expand=True)
+        if p.kind == "PIPE":
+            row = lay.row(align=True)
+            row.prop(p, "dn", text="")
+            if p.dn == "CUSTOM":
+                row.prop(p, "pipe_d")
+                row.prop(p, "pipe_wall")
+            else:
+                d, wall = PIPE_DN[int(p.dn)]
+                row.prop(p, "pipe_wall_set", text="", icon="MODIFIER")
+                if p.pipe_wall_set:
+                    row.prop(p, "pipe_wall")
+                else:
+                    row.label(text=f"Ø{d:g} × {wall:g}")
+        elif p.kind == "TRAY":
+            row = lay.row(align=True)
+            row.prop(p, "tray_w")
+            row.prop(p, "tray_h")
+            row.prop(p, "tray_t")
+        else:
+            draw_size(lay, p, "")
         lay.prop(p, "material")
         lay.operator("ifclib.duct_type", icon="MOD_LENGTH")
         hint(lay, "then draw with Shift+A")
