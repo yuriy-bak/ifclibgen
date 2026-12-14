@@ -16,8 +16,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from .ducts import (TOL, _bonsai, _scale, connect_nearest, ensure_segment_type, port_world, segment_ports,
-                    segments, set_keep, split_around)
+from .ducts import (TOL, Seg, _bonsai, _scale, connect_nearest, ensure_segment_type, port_world, segment_ports,
+                    segments, set_keep, split_around, trim_to)
 
 FLEX_CLASS = "IfcDuctSegmentType"
 
@@ -130,7 +130,6 @@ def flex_type(tool, section):
 
 def make_flex(tool, context, ea, pa, eb, pb):
     """Flexible duct from port pa (of ea) to port pb (of eb). Returns (object, length mm)."""
-    import bonsai.core.root
     from .ifclibgen import fittings
     sa, sb = port_section(tool, ea, pa), port_section(tool, eb, pb)
     if sa is None and sb is None:
@@ -141,26 +140,34 @@ def make_flex(tool, context, ea, pa, eb, pb):
     mm = 1000.0
     part, length = fittings.flex(sa, sb, np.array(p0) * mm, np.array(d0), np.array(p1) * mm, np.array(d1),
                                  xdir0=np.array(x0))
-    # mesh in metres, object origin at the first port
-    verts = [(Vector(c) / mm) - p0 for c in part.coords]
+    # ports: outward of the flex = into the element it joins
+    obj = _flex_element(tool, context, part, p0, [(p0, -d0), (p1, -d1)], [pa, pb], sa, sb, length)
+    return obj, length
+
+
+def _flex_element(tool, context, part, origin, ports, partners, sa, sb, length):
+    """IfcDuctSegment FLEXIBLESEGMENT from a mesh part (mm, world), ports [(point m, Z)],
+    connected to the partner ports; pset LibGen_Flexible {Length, Section}."""
+    import bonsai.core.root
+    import ifcopenshell.util.representation
+    mm = 1000.0
+    verts = [(Vector(c) / mm) - origin for c in part.coords]
     faces = [list(outer) for outer, _ in part.faces]
     me = bpy.data.meshes.new("Flexible Duct")
     me.from_pydata([tuple(v) for v in verts], [], faces)
     me.update()
     obj = bpy.data.objects.new("Flexible Duct", me)
-    obj.location = p0
+    obj.location = origin
     context.scene.collection.objects.link(obj)
     context.view_layer.update()
     body = tool.Geometry.get_body_context() if hasattr(tool.Geometry, "get_body_context") else None
-    import ifcopenshell.util.representation
     body = body or ifcopenshell.util.representation.get_context(tool.Ifc.get(), "Model", "Body", "MODEL_VIEW")
     el = bonsai.core.root.assign_class(tool.Ifc, tool.Collector, tool.Root, obj=obj, ifc_class="IfcDuctSegment",
                                        predefined_type="FLEXIBLESEGMENT", should_add_representation=True,
                                        context=body)
     obj = tool.Ifc.get_object(el)
     tool.Ifc.run("type.assign_type", related_objects=[el], relating_type=flex_type(tool, sa))
-    # ports at both ends, Z out of the duct
-    for at, d in ((p0, -d0), (p1, -d1)):  # outward of the flex = into the element it joins
+    for at, d in ports:
         port = tool.Ifc.run("system.add_port", element=el)
         z = Vector(d).normalized()
         x = z.orthogonal().normalized()
@@ -169,19 +176,142 @@ def make_flex(tool, context, ea, pa, eb, pb):
             m[i][0], m[i][1], m[i][2], m[i][3] = x[i], z.cross(x)[i], z[i], at[i]
         tool.Ifc.run("geometry.edit_object_placement", product=port, matrix=np.array(m), is_si=True)
     context.view_layer.update()
-    connect_nearest(tool, segment_ports(tool, el), [pa, pb])
+    connect_nearest(tool, segment_ports(tool, el), partners)
     pset = tool.Ifc.run("pset.add_pset", product=el, name="LibGen_Flexible")
     label = sa.label() if sa == sb else f"{sa.label()}-{sb.label()}"
     tool.Ifc.run("pset.edit_pset", pset=pset, properties={"Length": round(length, 1), "Section": label})
+    return obj
+
+
+SLEEVE_CLEARANCE = 10.0  # mm, the sleeve is drawn this much bigger than the duct (over the outside)
+
+
+def joint_ends(tool, seg_el, others=None):
+    """[(segment end port, other port, other element)]: ends of a duct segment that sit on
+    a port of another element (connected or just touching), others = limit to these elements."""
+    import ifcopenshell.util.system
+    out = []
+    ifc = tool.Ifc.get()
+    cands = others if others is not None else [e for e in ifc.by_type("IfcDistributionElement") if e != seg_el]
+    for sp in segment_ports(tool, seg_el):
+        w = port_world(tool, sp)
+        c = tool.System.get_connected_port(sp)
+        if c is not None:
+            oe = ifcopenshell.util.system.get_port_element(c)
+            if (others is None or oe in others) and (port_world(tool, c) - w).length < TOL:
+                out.append((sp, c, oe))
+            continue
+        for e in cands:
+            for p in free_ports(tool, e):
+                if (port_world(tool, p) - w).length < TOL:
+                    out.append((sp, p, e))
+                    break
+            else:
+                continue
+            break
+    return out
+
+
+def make_sleeve(tool, context, seg_el, seg_port, other_port, other_el, trim, overlap):
+    """Cut the duct back by trim (mm) from the joint and put a straight flexible sleeve over the
+    gap, overlap (mm) onto the duct end and onto the other element's spigot. Returns (obj, length mm)."""
+    from .ifclibgen import fittings
+    seg = Seg(tool, tool.Ifc.get_object(seg_el))
+    sec = seg.section
+    q = port_world(tool, other_port)
+    end = seg.end if (seg.end - q).length < (seg.start - q).length else seg.start
+    far = seg.start if end is seg.end else seg.end
+    d = (far - end).normalized()  # from the joint into the duct
+    if seg.length * 1000 < trim + overlap + 1:
+        raise ValueError(f"the duct is too short ({seg.length * 1000:.0f} mm)")
+    if tool.System.get_connected_port(seg_port) is not None:
+        tool.Ifc.run("system.disconnect_port", port=seg_port)
+    new_end = end + d * (trim / 1000)
+    trim_to(tool, seg, end, new_end)
+    context.view_layer.update()
+    if sec.shape == "round":
+        big = fittings.Section.round(sec.d + SLEEVE_CLEARANCE)
+    else:
+        big = fittings.Section.rect(sec.w + SLEEVE_CLEARANCE, sec.h + SLEEVE_CLEARANCE)
+    mm = 1000.0
+    a = end - d * (overlap / mm)
+    b = new_end + d * (overlap / mm)
+    part, length = fittings.flex(big, big, np.array(a) * mm, np.array(d), np.array(b) * mm, np.array(-d),
+                                 xdir0=np.array(seg.x))
+    seg_ports_now = [p for p in segment_ports(tool, seg_el)
+                     if (port_world(tool, p) - new_end).length < 0.01]
+    obj = _flex_element(tool, context, part, a, [(end, -d), (new_end, d)], [other_port] + seg_ports_now,
+                        sec, sec, length)
     return obj, length
+
+
+def _sleeve_props():
+    return {
+        "trim": bpy.props.FloatProperty(name="Cut Duct", default=40.0, min=1.0, soft_max=500.0,
+                                        description="Cut the duct back from the joint by this, mm (the visible gap)"),
+        "overlap": bpy.props.FloatProperty(name="Overlap", default=40.0, min=0.0, soft_max=200.0,
+                                           description="The sleeve goes this far over the duct end and over the "
+                                                       "spigot, mm"),
+    }
+
+
+class IFCLIB_OT_flex_sleeve(bpy.types.Operator):
+    """Flexible sleeve at a joint: the selected duct ends on a port of another element (e.g. an
+air handling unit spigot): cut the duct back and put a straight sleeve over the joint"""
+    bl_idname = "ifclib.flex_sleeve"
+    bl_label = "Flex Sleeve at Joint"
+    bl_options = {"REGISTER", "UNDO"}
+    __annotations__ = _sleeve_props()
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None and 1 <= len(context.selected_objects) <= 2
+
+    def execute(self, context):
+        tool = _bonsai()
+        els = [tool.Ifc.get_entity(o) for o in context.selected_objects]
+        els = [e for e in els if e is not None]
+        ducts = [e for e in els if e.is_a("IfcDuctSegment") and not _is_flex(e)]
+        if not ducts:
+            self.report({"ERROR"}, "Select a duct whose end sits on a port (and the element, if you like)")
+            return {"CANCELLED"}
+        others = [e for e in els if e not in ducts] or None
+        cursor = context.scene.cursor.location
+        best = None
+        for de in ducts:
+            for sp, op, oe in joint_ends(tool, de, others if len(ducts) == 1 else [x for x in ducts if x != de]):
+                # prefer equipment over another duct, then the end nearest the 3D cursor
+                key = (oe.is_a("IfcFlowSegment"), (port_world(tool, sp) - cursor).length)
+                if best is None or key < best[0]:
+                    best = (key, de, sp, op, oe)
+        if best is None:
+            self.report({"ERROR"}, "No duct end sits on a port of another element")
+            return {"CANCELLED"}
+        _, de, sp, op, oe = best
+        try:
+            obj, length = make_sleeve(tool, context, de, sp, op, oe, self.trim, self.overlap)
+        except ValueError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        from .systems_ui import adopt
+        adopt(tool, [tool.Ifc.get_entity(obj), de])
+        self.report({"INFO"}, f"Flexible sleeve {length:.0f} mm")
+        return {"FINISHED"}
+
+
+def _is_flex(e):
+    t = e.IsTypedBy[0].RelatingType if getattr(e, "IsTypedBy", None) else None
+    return t is not None and t.PredefinedType == "FLEXIBLESEGMENT"
 
 
 class IFCLIB_OT_flex_connector(bpy.types.Operator):
     """Join the nearest free ports of the two selected elements with a flexible duct
-(fabric sleeve or flexible hose) along a smooth curve; straight when they face each other"""
+(fabric sleeve or flexible hose) along a smooth curve; straight when they face each other.
+If a duct already ends on the other element's port: cut it back and put a sleeve over the joint"""
     bl_idname = "ifclib.flex_connector"
     bl_label = "Flex Connector"
     bl_options = {"REGISTER", "UNDO"}
+    __annotations__ = _sleeve_props()
 
     @classmethod
     def poll(cls, context):
@@ -193,6 +323,9 @@ class IFCLIB_OT_flex_connector(bpy.types.Operator):
         if any(e is None for e in els):
             self.report({"ERROR"}, "Select two IFC elements")
             return {"CANCELLED"}
+        if any(e.is_a("IfcDuctSegment") and not _is_flex(e) and joint_ends(tool, e, [x for x in els if x != e])
+               for e in els):
+            return bpy.ops.ifclib.flex_sleeve(trim=self.trim, overlap=self.overlap)
         pair = nearest_free_pair(tool, *els)
         if pair is None:
             self.report({"ERROR"}, "Both elements need a free port")
@@ -637,6 +770,10 @@ class IFCLIB_PT_terminals(bpy.types.Panel):
         box.label(text="Two selected elements", icon="RESTRICT_SELECT_OFF")
         box.operator("ifclib.flex_connector", icon="FORCE_CURVE")
         hint(box, "nearest free ports, smooth curve")
+        box = lay.box()
+        box.label(text="Duct ending on a spigot", icon="SNAP_FACE_CENTER")
+        box.operator("ifclib.flex_sleeve", icon="MOD_SOLIDIFY")
+        hint(box, "cuts the duct, sleeve over the joint")
 
 
-classes = [IFCLIB_OT_flex_connector, IFCLIB_OT_insert_damper, IFCLIB_OT_insert_terminal, IFCLIB_PT_terminals]
+classes = [IFCLIB_OT_flex_connector, IFCLIB_OT_flex_sleeve, IFCLIB_OT_insert_damper, IFCLIB_OT_insert_terminal, IFCLIB_PT_terminals]
