@@ -23,6 +23,7 @@ SOURCE = "ifclibgen/duct-fittings"
 IFC_CLASS = "IfcDuctFittingType"
 STYLE = "galvanised"
 STYLES = {STYLE: {"rgb": [0.72, 0.74, 0.76], "transparency": 0.0}}
+MATERIAL = "Galvanised Steel"  # the colour lives on the material, so a system colour can override it
 COLLAR = 50.0  # straight end of a fitting that goes into the duct, mm
 
 
@@ -178,7 +179,8 @@ def _turn_up(td):
 
 def _package(name, predefined, td, element_type="", ifc_class=IFC_CLASS):
     td.name = name
-    return Package(SOURCE, {"class": ifc_class, "predefined": predefined, "element_type": element_type},
+    return Package(SOURCE, {"class": ifc_class, "predefined": predefined, "element_type": element_type,
+                            "material": {"name": MATERIAL, "rgb": STYLES[STYLE]["rgb"]}},
                    "", "duct-fittings", dict(STYLES), [td])
 
 
