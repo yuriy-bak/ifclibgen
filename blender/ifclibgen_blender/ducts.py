@@ -356,6 +356,8 @@ def insert_inline(tool, context, seg, pkg, at_point, anchor="CENTER", offset=0.0
         if flip:
             sides.reverse()
         tc = sides[0]
+    # the fixed point, kept when the silencer is edited later: the cursor's edge or the centre
+    keep = "Centre" if anchor == "CENTER" else ("Inlet" if tc > t else "Outlet")
     lo, hi = total / 2, seg.length - total / 2
     if seg.length < total + TOL:
         raise ValueError(f"{td.name} ({total * 1000:g} mm) is longer than the duct ({seg.length * 1000:.0f} mm)")
@@ -388,7 +390,102 @@ def insert_inline(tool, context, seg, pkg, at_point, anchor="CENTER", offset=0.0
     context.view_layer.update()
     seg_ports = [p for e in affected for p in segment_ports(tool, e)] + neighbours
     connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
+    set_keep(tool, element, "Centre" if abs(shift) > 1e-4 else keep)
     return obj, len(connected), abs(shift)
+
+
+PSET_PLACEMENT = "LibGen_Placement"
+KEEP_ITEMS = [("Centre", "Centre", "The centre stays where it is"),
+              ("Inlet", "Inlet End", "The inlet end stays (e.g. at a wall face)"),
+              ("Outlet", "Outlet End", "The outlet end stays")]
+
+
+def set_keep(tool, element, keep):
+    import ifcopenshell.util.element
+    ifc = tool.Ifc.get()
+    pset = ifcopenshell.util.element.get_pset(element, PSET_PLACEMENT, should_inherit=False)
+    pset = ifc.by_id(pset["id"]) if pset else tool.Ifc.run("pset.add_pset", product=element, name=PSET_PLACEMENT)
+    tool.Ifc.run("pset.edit_pset", pset=pset, properties={"Keep": keep})
+
+
+def get_keep(element):
+    import ifcopenshell.util.element
+    v = (ifcopenshell.util.element.get_pset(element, PSET_PLACEMENT, should_inherit=False) or {}).get("Keep")
+    return v if v in ("Centre", "Inlet", "Outlet") else "Centre"
+
+
+def silencer_info(element):
+    """(connection Section, params dict) of a silencer made by ifclibgen, else (None, {})."""
+    import ifcopenshell.util.element
+    from .ifclibgen.fittings import parse_section
+    t = ifcopenshell.util.element.get_type(element)
+    if t is None or not (t.Name or "").startswith("Duct Silencer "):
+        return None, {}
+    try:
+        sec = parse_section(t.Name.split()[2])
+    except Exception:
+        return None, {}
+    return sec, ifcopenshell.util.element.get_pset(t, "LibGen_Parameters") or {}
+
+
+def resize_inline(tool, context, obj, pkg, keep):
+    """Give an in-line product (silencer) the type of pkg, keeping its `keep` point in place;
+    the duct segments joined to it by ports are stretched or shortened to follow."""
+    import numpy as np
+    import ifcopenshell.util.placement
+    import ifcopenshell.util.system
+    element = tool.Ifc.get_entity(obj)
+    new_td = pkg.types[0]
+    new_total = new_td.params["TotalLength"] / 1000
+    m0 = obj.matrix_world.copy()
+    x = m0.col[0].to_3d().normalized()
+    ports = segment_ports(tool, element)
+    _, old_params = silencer_info(element)
+    old_total = float(old_params.get("TotalLength", 0)) / 1000
+    if old_total <= 0:
+        raise ValueError("not a silencer made by ifclibgen")
+    # what each side is joined to
+    sides = {}
+    for p in ports:
+        w = port_world(tool, p)
+        name = "Inlet" if (w - m0.translation).length < (w - (m0.translation + x * old_total)).length else "Outlet"
+        c = tool.System.get_connected_port(p)
+        sides[name] = (p, w, c, ifcopenshell.util.system.get_port_element(c) if c is not None else None)
+    movable = {n for n, (_, _, c, e) in sides.items() if c is None or e.is_a("IfcDuctSegment")}
+    fixed = [n for n in ("Inlet", "Outlet") if n not in movable]
+    if len(fixed) == 2 and abs(new_total - old_total) > 1e-6:
+        raise ValueError("both ends are joined to fittings: nothing can stretch")
+    if fixed and keep != fixed[0]:
+        keep = fixed[0]
+    d = old_total - new_total
+    shift = {"Inlet": 0.0, "Outlet": d, "Centre": d / 2}[keep]
+    m1 = m0.copy()
+    m1.translation = m0.translation + x * shift
+    ftype, _ = ensure_fitting_type(tool, pkg)
+    # new type, new place
+    bpy.ops.bim.assign_type(relating_type=ftype.id(), related_object=obj.name)
+    obj.matrix_world = m1
+    context.view_layer.update()
+    bpy.ops.bim.edit_object_placement(obj=obj.name)
+    new_world = {"Inlet": m1 @ Vector((0, 0, 0)), "Outlet": m1 @ Vector((new_total, 0, 0))}
+    # occurrence ports to the new ends
+    for name, (p, w, c, e) in sides.items():
+        pm = np.array(ifcopenshell.util.placement.get_placement(p.ObjectPlacement, should_return_si=True), float)
+        pm[:3, 3] = list(new_world[name])  # same orientation, new position
+        tool.Ifc.run("geometry.edit_object_placement", product=p, matrix=pm, is_si=True)
+    # neighbours follow
+    affected = []
+    for name, (p, w, c, e) in sides.items():
+        if e is None or not e.is_a("IfcDuctSegment"):
+            continue
+        tool.Ifc.run("system.disconnect_port", port=p)
+        if (new_world[name] - w).length > 1e-6:
+            trim_to(tool, Seg(tool, tool.Ifc.get_object(e)), w, new_world[name])
+        affected.append(e)
+    context.view_layer.update()
+    connect_nearest(tool, ports, [q for e in affected for q in segment_ports(tool, e)])
+    set_keep(tool, element, keep)
+    return keep
 
 
 def _perp_in(seg, z):
@@ -666,6 +763,70 @@ both halves are trimmed and connected by ports"""
         return {"FINISHED"}
 
 
+def active_silencer(context):
+    tool = _bonsai()
+    obj = context.active_object
+    el = tool.Ifc.get_entity(obj) if tool and obj else None
+    if el is None or not el.is_a("IfcDuctSilencer"):
+        return None, None
+    return obj, el
+
+
+class IFCLIB_OT_edit_silencer(bpy.types.Operator):
+    """Change the length or body of the selected silencer. The chosen point stays in place,
+the ducts joined to it are stretched or shortened, connections are kept"""
+    bl_idname = "ifclib.edit_silencer"
+    bl_label = "Edit Silencer"
+    bl_options = {"REGISTER", "UNDO"}
+    __annotations__ = _silencer_props()
+    __annotations__["keep"] = bpy.props.EnumProperty(name="Keep", items=KEEP_ITEMS,
+                                                     description="Which point of the silencer stays in place")
+
+    @classmethod
+    def poll(cls, context):
+        return active_silencer(context)[1] is not None
+
+    def invoke(self, context, event):
+        from .ifclibgen.fittings import SILENCER_CASING, Section
+        _, el = active_silencer(context)
+        sec, params = silencer_info(el)
+        if sec is None:
+            self.report({"ERROR"}, "This silencer was not made by ifclibgen")
+            return {"CANCELLED"}
+        length = float(params.get("Length", 900))
+        key = str(int(length)) if length in (600.0, 900.0, 1200.0) else "CUSTOM"
+        self.sil_length = key
+        self.sil_custom = length
+        bw, bh = float(params.get("BodyWidth", 0)), float(params.get("BodyHeight", 0))
+        if sec.shape == "round":
+            self.sil_body = "" if abs(bw - sec.d - SILENCER_CASING) < 0.01 else f"{bw:g}"
+        else:
+            self.sil_body = "" if Section.rect(bw, bh) == sec else f"{bw:g}x{bh:g}"
+        self.keep = get_keep(el)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        draw_silencer(self.layout, self)
+        self.layout.prop(self, "keep")
+
+    def execute(self, context):
+        tool = _bonsai()
+        obj, el = active_silencer(context)
+        sec, _ = silencer_info(el)
+        if sec is None:
+            self.report({"ERROR"}, "This silencer was not made by ifclibgen")
+            return {"CANCELLED"}
+        try:
+            pkg = silencer_package(self, sec)
+            kept = resize_inline(tool, context, obj, pkg, self.keep)
+        except Exception as e:
+            self.report({"ERROR"}, str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}")
+            return {"CANCELLED"}
+        note = "" if kept == self.keep else f" ({kept} kept: the other end is joined to a fitting)"
+        self.report({"INFO"}, f"{pkg.types[0].name}{note}")
+        return {"FINISHED"}
+
+
 # --------------------------------------------------------------------------
 # sections (звенья)
 
@@ -869,13 +1030,21 @@ class IFCLIB_PT_duct_fittings(bpy.types.Panel):
         op = box.operator("ifclib.insert_silencer", icon="MOD_PHYSICS")
         for k in SILENCER_KEYS:  # the button starts from the panel's settings, F9 adjusts after
             setattr(op, k, getattr(p, k))
+        obj, el = active_silencer(context)
+        if el is not None:
+            box = lay.box()
+            t = el.IsTypedBy[0].RelatingType.Name if el.IsTypedBy else el.Name
+            box.label(text=f"Selected: {t}", icon="MOD_PHYSICS")
+            row = box.row()
+            row.label(text=f"Keeps: {get_keep(el)}")
+            row.operator("ifclib.edit_silencer", text="Edit…", icon="GREASEPENCIL")
         box = lay.box()
         box.label(text="Free, any size", icon="ORIENTATION_CURSOR")
         box.operator("ifclib.add_fitting", icon="ADD")
 
 
 classes = [IFCLIB_PG_duct, IFCLIB_OT_duct_type, IFCLIB_OT_add_fitting, IFCLIB_OT_fitting_from_selection,
-           IFCLIB_OT_insert_silencer, IFCLIB_OT_duct_rules, IFCLIB_OT_duct_sections,
+           IFCLIB_OT_insert_silencer, IFCLIB_OT_edit_silencer, IFCLIB_OT_duct_rules, IFCLIB_OT_duct_sections,
            IFCLIB_OT_duct_sections_export, IFCLIB_PT_ducts, IFCLIB_PT_duct_fittings, IFCLIB_PT_duct_sections]
 
 
