@@ -22,6 +22,8 @@ python -m ifclibgen fitting tee main=250x300 branch=160 -o out/tee.ifc   # па�
 python -m ifclibgen fitting silencer section=160 length=900 -o out/sil.ifc  # глушитель (body=Ø или WxH)
 python -m ifclibgen sections KK-22.ifc -o sections.csv       # звенья и соединители воздуховодов проекта → CSV
 python -m ifclibgen check out/library.ifc                    # схема, геометрия, порты
+# порты на гранях габарита; у изделий, которые частью входят в трубу (ниппель, вставка),
+# pset LibGen_Installation.PortsInsideBody = true снимает эту проверку
 python -m ifclibgen.preview out/lib/example-dampers.ifc out/p.png "Example damper 600x400"
 ```
 
