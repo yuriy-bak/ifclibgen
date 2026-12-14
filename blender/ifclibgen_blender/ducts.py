@@ -459,12 +459,36 @@ def silencer_package(props, section):
     return fittings.silencer(section, length, body)
 
 
-def draw_silencer(lay, props):
+def _place_props():
+    return {
+        "anchor": bpy.props.EnumProperty(
+            name="Cursor at", default="CENTER",
+            items=[("CENTER", "Centre", "The 3D cursor is the centre of the silencer"),
+                   ("END", "Edge", "The 3D cursor is an end of the silencer (e.g. a wall face): "
+                                   "it goes to the side where there is room")]),
+        "flip": bpy.props.BoolProperty(name="Other Side",
+                                       description="Put the silencer on the other side of the cursor"),
+        "offset": bpy.props.FloatProperty(
+            name="Offset", default=0.0, subtype="DISTANCE",
+            description="Gap from the cursor to the silencer (Edge) or shift of the centre along the duct (Centre)"),
+    }
+
+
+SILENCER_KEYS = ("sil_length", "sil_custom", "sil_body", "anchor", "flip", "offset")
+
+
+def draw_silencer(lay, props, place=False):
     row = lay.row(align=True)
     row.prop(props, "sil_length", expand=True)
     if props.sil_length == "CUSTOM":
         lay.prop(props, "sil_custom")
     lay.prop(props, "sil_body")
+    if place:
+        row = lay.row(align=True)
+        row.prop(props, "anchor", expand=True)
+        if props.anchor == "END":
+            row.prop(props, "flip", toggle=True)
+        lay.prop(props, "offset")
 SHAPE_ITEMS = [("RECT", "Rect", "Rectangular W x H"), ("ROUND", "Round", "Round D")]
 
 
@@ -611,30 +635,14 @@ both halves are trimmed and connected by ports"""
     bl_idname = "ifclib.insert_silencer"
     bl_label = "Insert Silencer"
     bl_options = {"REGISTER", "UNDO"}
-    __annotations__ = _silencer_props()
-    __annotations__["anchor"] = bpy.props.EnumProperty(
-        name="Cursor at", default="CENTER",
-        items=[("CENTER", "Centre", "The 3D cursor is the centre of the silencer"),
-               ("END", "Edge", "The 3D cursor is an end of the silencer (e.g. a wall face): "
-                               "it goes to the side where there is room")])
-    __annotations__["flip"] = bpy.props.BoolProperty(
-        name="Other Side", description="Put the silencer on the other side of the cursor")
-    __annotations__["offset"] = bpy.props.FloatProperty(
-        name="Offset", default=0.0, subtype="DISTANCE",
-        description="Gap from the cursor to the silencer (Edge) or shift of the centre along the duct (Centre)")
+    __annotations__ = {**_silencer_props(), **_place_props()}
 
     @classmethod
     def poll(cls, context):
         return _bonsai() is not None and len(context.selected_objects) == 1
 
     def draw(self, context):
-        lay = self.layout
-        draw_silencer(lay, self)
-        row = lay.row(align=True)
-        row.prop(self, "anchor", expand=True)
-        if self.anchor == "END":
-            lay.prop(self, "flip")
-        lay.prop(self, "offset")
+        draw_silencer(self.layout, self, place=True)
 
     def execute(self, context):
         tool = _bonsai()
@@ -805,6 +813,8 @@ class IFCLIB_PG_duct(bpy.types.PropertyGroup):
     __annotations__["min_insert"] = bpy.props.FloatProperty(name="Min insert", default=200, min=0,
                                                             description="Shortest insert that is made, mm")
     __annotations__["summary"] = bpy.props.StringProperty(options={"HIDDEN"})
+    __annotations__.update(_silencer_props())
+    __annotations__.update(_place_props())
 
 
 class IFCLIB_PT_ducts(bpy.types.Panel):
@@ -854,7 +864,11 @@ class IFCLIB_PT_duct_fittings(bpy.types.Panel):
         hint(box, "bend, transition, tee or tap")
         box = lay.box()
         box.label(text="One segment + 3D cursor", icon="PIVOT_CURSOR")
-        box.operator("ifclib.insert_silencer", icon="MOD_PHYSICS")
+        p = context.scene.ifclib_duct
+        draw_silencer(box, p, place=True)
+        op = box.operator("ifclib.insert_silencer", icon="MOD_PHYSICS")
+        for k in SILENCER_KEYS:  # the button starts from the panel's settings, F9 adjusts after
+            setattr(op, k, getattr(p, k))
         box = lay.box()
         box.label(text="Free, any size", icon="ORIENTATION_CURSOR")
         box.operator("ifclib.add_fitting", icon="ADD")
