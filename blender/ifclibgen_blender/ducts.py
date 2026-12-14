@@ -340,13 +340,25 @@ def split_around(tool, seg, cut_point, inlet, outlet):
     return out
 
 
-def insert_inline(tool, context, seg, pkg, at_point):
-    """Put an in-line product (silencer) into seg, centred at at_point's projection on the axis."""
+def insert_inline(tool, context, seg, pkg, at_point, anchor="CENTER", offset=0.0, flip=False):
+    """Put an in-line product (silencer) into seg at at_point's projection on the axis.
+    anchor: the point is its CENTER, or one END (an edge, e.g. a wall face): the product
+    goes from there to the side where it fits (the longer side if both; flip = the other
+    side). offset (m) moves it further away from the point. Returns (obj, connected, side)."""
     td = pkg.types[0]
     total = td.params["TotalLength"] / 1000
-    t, foot, _ = seg.project(at_point)
-    if t - total / 2 < TOL or t + total / 2 > seg.length - TOL:
+    t, _, _ = seg.project(at_point)
+    if anchor == "CENTER":
+        tc = t + offset
+    else:
+        sides = [t + offset + total / 2, t - offset - total / 2]  # along the duct, back
+        sides.sort(key=lambda c: -min(c, seg.length - c))  # the side with more room first
+        if flip:
+            sides.reverse()
+        tc = sides[0]
+    if tc - total / 2 < TOL or tc + total / 2 > seg.length - TOL:
         raise ValueError(f"{td.name} ({total * 1000:g} mm) does not fit there: move the 3D cursor along the duct")
+    foot = seg.start + seg.dir * tc
     ftype, _ = ensure_fitting_type(tool, pkg)
     matrix = frame_matrix(foot - seg.dir * (total / 2), seg.dir, seg.x)
     world = {p["name"]: matrix @ (Vector(p["at"]) / 1000) for p in td.ports}
@@ -579,13 +591,29 @@ both halves are trimmed and connected by ports"""
     bl_label = "Insert Silencer"
     bl_options = {"REGISTER", "UNDO"}
     __annotations__ = _silencer_props()
+    __annotations__["anchor"] = bpy.props.EnumProperty(
+        name="Cursor at", default="CENTER",
+        items=[("CENTER", "Centre", "The 3D cursor is the centre of the silencer"),
+               ("END", "Edge", "The 3D cursor is an end of the silencer (e.g. a wall face): "
+                               "it goes to the side where there is room")])
+    __annotations__["flip"] = bpy.props.BoolProperty(
+        name="Other Side", description="Put the silencer on the other side of the cursor")
+    __annotations__["offset"] = bpy.props.FloatProperty(
+        name="Offset", default=0.0, subtype="DISTANCE",
+        description="Gap from the cursor to the silencer (Edge) or shift of the centre along the duct (Centre)")
 
     @classmethod
     def poll(cls, context):
         return _bonsai() is not None and len(context.selected_objects) == 1
 
     def draw(self, context):
-        draw_silencer(self.layout, self)
+        lay = self.layout
+        draw_silencer(lay, self)
+        row = lay.row(align=True)
+        row.prop(self, "anchor", expand=True)
+        if self.anchor == "END":
+            lay.prop(self, "flip")
+        lay.prop(self, "offset")
 
     def execute(self, context):
         tool = _bonsai()
@@ -596,7 +624,8 @@ both halves are trimmed and connected by ports"""
         seg = segs[0]
         try:
             pkg = silencer_package(self, seg.section)
-            obj, n = insert_inline(tool, context, seg, pkg, context.scene.cursor.location.copy())
+            obj, n = insert_inline(tool, context, seg, pkg, context.scene.cursor.location.copy(),
+                                   self.anchor, self.offset, self.flip)
         except Exception as e:
             self.report({"ERROR"}, f"{type(e).__name__}: {e}" if not isinstance(e, ValueError) else str(e))
             return {"CANCELLED"}
