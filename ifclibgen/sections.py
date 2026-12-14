@@ -16,6 +16,8 @@ of two duct elements by ports (segment-segment, segment-fitting,
 fitting-fitting, silencers too). They are counted by the size of the duct they join.
 
 Silencers are listed apart, by system and type (one row per size and length).
+Flexible ducts (PredefinedType FLEXIBLESEGMENT) are not split into pieces: their
+centre-line length is summed per system and section (pset LibGen_Flexible).
 
 Everything is in millimetres. Works on any IFC file, no Blender needed.
 """
@@ -31,7 +33,8 @@ import ifcopenshell.util.system
 import ifcopenshell.util.unit
 
 PSET_RULE = "LibGen_DuctSectionRule"  # on the type: StandardLength, MinInsert (mm)
-PSET_RESULT = "LibGen_DuctSections"  # on the segment: Split, StandardCount, Inserts, Length
+PSET_RESULT = "LibGen_DuctSections"
+PSET_FLEX = "LibGen_Flexible"  # on a flexible duct: Length (mm), Section  # on the segment: Split, StandardCount, Inserts, Length
 DEFAULTS = {"rect": (1200.0, 200.0), "round": (3000.0, 200.0)}
 STEP = 100.0
 EPS = 0.5  # mm
@@ -154,6 +157,7 @@ class Schedule:
     runs: list = field(default_factory=list)
     connectors: dict = field(default_factory=lambda: defaultdict(int))  # (system, section) -> count
     silencers: dict = field(default_factory=lambda: defaultdict(int))  # (system, section, length) -> count
+    flexible: dict = field(default_factory=lambda: defaultdict(float))  # (system, section) -> length mm
 
     def summary(self):
         """Rows: system, section, item, length mm, count (pieces and connectors)."""
@@ -175,9 +179,19 @@ class Schedule:
             rows.append([system, section, "Total length", round(total, 1), ""])
         for (system, section, length), n in self.silencers.items():
             rows.append([system, section, "Silencer", length, n])
-        order = {"Standard section": 0, "Insert": 1, "Connector": 2, "Total length": 3, "Silencer": 4}
+        for (system, section), length in self.flexible.items():
+            rows.append([system, section, "Flexible duct", round(length, 1), ""])
+        order = {"Standard section": 0, "Insert": 1, "Connector": 2, "Total length": 3, "Silencer": 4,
+                 "Flexible duct": 5}
         rows.sort(key=lambda r: (r[0], r[1], order[r[2]], -(r[3] or 0) if r[3] != "" else 0))
         return rows
+
+
+def is_flexible(element):
+    if element.PredefinedType == "FLEXIBLESEGMENT":
+        return True
+    t = ifcopenshell.util.element.get_type(element)
+    return t is not None and t.PredefinedType == "FLEXIBLESEGMENT"
 
 
 def is_duct(element):
@@ -204,6 +218,12 @@ def schedule(f):
     sch = Schedule()
     section_of = {}
     for el in f.by_type("IfcDuctSegment"):
+        if is_flexible(el):
+            ps = ifcopenshell.util.element.get_pset(el, PSET_FLEX) or {}
+            label = ps.get("Section") or "?"
+            section_of[el.id()] = label
+            sch.flexible[(system_name(el), label)] += float(ps.get("Length") or 0)
+            continue
         shape, label = profile_section(segment_profile(el), k)
         section_of[el.id()] = label
         length = segment_length(el, k)

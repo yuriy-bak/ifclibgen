@@ -54,6 +54,8 @@ derived:                                # вычисляемые, по поря�
   nb: "max(1, round(B / 100))"
 styles: {galv: {rgb: [0.72, 0.74, 0.76]}}
 default_style: galv
+material: Galvanised Steel              # необязательно: цвет default_style уходит на материал типа,
+                                        # тогда цвет системы на элементе его перекрывает
 geometry:                               # список примитивов, мм, Z вверх
   - frame: {size: [L, E, B], center: ["L/2", 0, 0], axis: x, wall: 1.5}
   - box: {size: [95, "E - 4", 2], center: ["L/2", 0, "-B/2 + B*(i + 0.5)/nb"]}

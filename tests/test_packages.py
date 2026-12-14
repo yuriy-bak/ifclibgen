@@ -46,3 +46,17 @@ def test_rebuild_group(tmp_path):
     f = ifcopenshell.open(path)
     assert sorted(t.Name for t in f.by_type("IfcDuctSilencerType")) == ["Box A", "Box B"]
     assert len(f.by_type("IfcDistributionPort")) == 2
+
+
+def test_template_material(tmp_path):
+    """material: the default colour sits on the type's material, other styles stay on their parts."""
+    import ifcopenshell.util.element
+    pkg = core.template_packages(TPL, DATA, only=["example/damper"])[0][0]
+    out = tmp_path / "damper.ifc"
+    core.write_packages([pkg], str(out))
+    f = ifcopenshell.open(str(out))
+    t = f.by_type("IfcDamperType")[0]
+    m = ifcopenshell.util.element.get_material(t)
+    assert m.Name == "Steel" and m.HasRepresentation
+    styled = [i for i in t.RepresentationMaps[0].MappedRepresentation.Items if i.StyledByItem]
+    assert styled and all(i.StyledByItem[0].Styles[0].Name.endswith("black") for i in styled)

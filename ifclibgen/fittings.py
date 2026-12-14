@@ -180,7 +180,7 @@ def _turn_up(td):
 def _package(name, predefined, td, element_type="", ifc_class=IFC_CLASS):
     td.name = name
     return Package(SOURCE, {"class": ifc_class, "predefined": predefined, "element_type": element_type,
-                            "material": {"name": MATERIAL, "rgb": STYLES[STYLE]["rgb"]}},
+                            "material": {"name": MATERIAL, "rgb": STYLES[STYLE]["rgb"], "style": STYLE}},
                    "", "duct-fittings", dict(STYLES), [td])
 
 
@@ -301,6 +301,62 @@ def cap(section, length=30.0, chord=None):
     ports = [section.port("Inlet", (0, 0, 0), (-1, 0, 0), (0, 1, 0))]
     td = TypeDef("", [part], ports=ports, insertion="центр входа, заглушка по +X", params={"Length": float(length)})
     return _package(f"Duct Cap {section.label()}", "OBSTRUCTION", td, "Cap")
+
+
+# --------------------------------------------------------------------------
+# flexible duct between two ports (geometry of one element, not a type)
+
+FLEX_MATERIAL = "Fabric"
+FLEX_RGB = [0.86, 0.86, 0.82]
+
+
+def flex_path(p0, d0, p1, d1, steps=None):
+    """Points of a smooth run from port p0 (its outward direction d0) to port p1 (outward d1):
+    a cubic Bezier tangent to both ports, a straight line when they face each other in line."""
+    p0, d0, p1, d1 = (np.asarray(v, float) for v in (p0, d0, p1, d1))
+    d0, d1 = d0 / np.linalg.norm(d0), d1 / np.linalg.norm(d1)
+    chord = np.linalg.norm(p1 - p0)
+    if chord < 1e-6:
+        raise ValueError("the two ports are at the same point")
+    u = (p1 - p0) / chord
+    if np.dot(d0, u) > 0.9999 and np.dot(-d1, u) > 0.9999:
+        return [p0, p1]
+    k = chord * 0.4
+    c0, c1 = p0 + d0 * k, p1 + d1 * k
+    steps = steps or max(8, min(48, int(chord / 50)))
+    pts = []
+    for i in range(steps + 1):
+        t = i / steps
+        pts.append((1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * c0 + 3 * (1 - t) * t ** 2 * c1 + t ** 3 * p1)
+    return pts
+
+
+def flex(inlet, outlet, p0, d0, p1, d1, xdir0=None, chord=None):
+    """Mesh of a flexible duct (mm, coordinates as given) and its centre-line length.
+    The section changes smoothly from inlet to outlet if they differ; xdir0 is the
+    width axis at p0 (for rectangles), carried along the run without twisting."""
+    pts = flex_path(p0, d0, p1, d1)
+    n = ring_count(inlet, outlet, chord=chord)
+    ra, rb = ring(inlet, n), ring(outlet, n)
+    tangents = []
+    for i, p in enumerate(pts):
+        a = pts[max(0, i - 1)]
+        b = pts[min(len(pts) - 1, i + 1)]
+        tangents.append((b - a) / np.linalg.norm(b - a))
+    t0 = tangents[0]
+    x = np.asarray(xdir0, float) if xdir0 is not None else np.cross(t0, [0, 0, 1])
+    if np.linalg.norm(x - np.dot(x, t0) * t0) < 1e-6:
+        x = np.cross(t0, [1, 0, 0])
+    frames, rings, length = [], [], 0.0
+    for i, (p, t) in enumerate(zip(pts, tangents)):
+        x = x - np.dot(x, t) * t  # parallel transport of the width axis
+        x = x / np.linalg.norm(x)
+        frames.append(frame(p, t, x))
+        f = i / (len(pts) - 1)
+        rings.append([(ua + (ub - ua) * f, va + (vb - va) * f) for (ua, va), (ub, vb) in zip(ra, rb)])
+        if i:
+            length += float(np.linalg.norm(p - pts[i - 1]))
+    return sweep(frames, rings, style=None), length
 
 
 SILENCER_CLASS = "IfcDuctSilencerType"

@@ -231,9 +231,15 @@ def template_package(t, rows, group="", chord=None):
     """Expand a template over size rows into a Package (geometry computed)."""
     spec = t.spec
     ifc = {k: v for k, v in spec["ifc"].items()}
+    default_style = spec.get("default_style")
+    if spec.get("material"):
+        # the default style's colour goes on the type's material (an element colour such as a
+        # system colour can then override it); parts with another style keep their own
+        sdef = (spec.get("styles") or {}).get(default_style) or {}
+        ifc["material"] = {"name": spec["material"], "rgb": sdef.get("rgb", [0.8, 0.8, 0.8]),
+                           "transparency": sdef.get("transparency", 0.0), "style": default_style}
     pkg = Package(t.id, ifc, spec.get("manufacturer", ""), group, dict(spec.get("styles") or {}))
     geo = Builder(chord)
-    default_style = spec.get("default_style")
     consts = spec.get("constants") or {}
     for row in rows:
         env = resolve_params(t, row)
@@ -361,7 +367,7 @@ def write_type(lib, pkg, t):
     items = []
     for part in parts:
         s = _faceset(f, part)
-        if part.style and not mat:
+        if part.style and not (mat and part.style == mat.get("style", part.style)):
             sdef = pkg.styles.get(part.style) or {}
             st = lib.style(f"{pkg.manufacturer} {part.style}".strip(), sdef.get("rgb", [0.8, 0.8, 0.8]), sdef.get("transparency", 0.0))
             f.createIfcStyledItem(s, [st], None)

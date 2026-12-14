@@ -69,3 +69,16 @@ def test_silencer_defaults():
         F.silencer(F.Section.rect(500, 400), body="400x400")
     assert F.kwargs(["section=250x300", "body=500x400"])["body"] == F.Section.rect(500, 400)
     assert F.kwargs(["section=160", "body=300"])["body"] == 300.0
+
+
+def test_flex():
+    import math
+    s = F.Section.round(160)
+    part, length = F.flex(s, s, (0, 0, 0), (1, 0, 0), (1000, 0, 0), (-1, 0, 0))
+    assert closed(part) and abs(length - 1000) < 1e-6 and len(part.coords) == 2 * len(F.ring(s))
+    # an S between two parallel ports, sideways offset 500
+    part, length = F.flex(s, s, (0, 0, 0), (1, 0, 0), (1000, 500, 0), (-1, 0, 0))
+    assert closed(part) and math.hypot(1000, 500) < length < 1000 + 500
+    # down into a diffuser neck, round to square
+    part, _ = F.flex(s, F.Section.rect(150, 150), (0, 0, 0), (1, 0, 0), (600, 0, -400), (0, 0, 1))
+    assert closed(part)

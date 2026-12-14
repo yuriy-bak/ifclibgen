@@ -17,6 +17,7 @@ styles:
   steel: {rgb: [0.70, 0.72, 0.75]}
   black: {rgb: [0.15, 0.15, 0.15]}
 default_style: steel
+material: Steel
 geometry:
   - frame: {size: [L, W, H], center: ["L/2", 0, 0], axis: x, wall: 1.5}
   - frame: {size: [4, "W + 2*F", "H + 2*F"], center: [2, 0, 0], axis: x, wall: F}
