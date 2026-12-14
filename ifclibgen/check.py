@@ -9,6 +9,26 @@ import ifcopenshell.util.system
 import ifcopenshell.validate
 
 
+def _local_placement(placement):
+    """4x4 matrix of an IfcLocalPlacement chain in the file's own length unit
+    (ifcopenshell 0.8 get_local_placement; 0.9 dropped it)."""
+    m = np.eye(4)
+    while placement is not None:
+        rp = placement.RelativePlacement
+        z = np.array(rp.Axis.DirectionRatios if getattr(rp, "Axis", None) else (0, 0, 1), float)
+        x = np.array(rp.RefDirection.DirectionRatios if getattr(rp, "RefDirection", None) else (1, 0, 0), float)
+        z /= np.linalg.norm(z)
+        x = x - np.dot(x, z) * z
+        x /= np.linalg.norm(x)
+        local = np.eye(4)
+        local[:3, 0], local[:3, 1], local[:3, 2] = x, np.cross(z, x), z
+        local[:3, 3] = rp.Location.Coordinates
+        m = local @ m
+        placement = getattr(placement, "PlacementRelTo", None)
+    return m
+
+
+
 def type_mesh(settings, t):
     """Triangulated body of a type's first representation map, in mm."""
     maps = t.RepresentationMaps or []
@@ -58,7 +78,7 @@ def check_file(path, tol=1.0):
             continue
         lo, hi = v.min(0), v.max(0)
         for port in ifcopenshell.util.system.get_ports(t):
-            m = ifcopenshell.util.placement.get_local_placement(port.ObjectPlacement)
+            m = _local_placement(port.ObjectPlacement)
             p, d = m[:3, 3], m[:3, 2]
             # port must sit on the bounding box and point outwards
             out_of_box = np.maximum(lo - p, 0) + np.maximum(p - hi, 0)
@@ -66,6 +86,8 @@ def check_file(path, tol=1.0):
                 problems.append(f"{t.Name}: port {port.Name} is {np.linalg.norm(out_of_box):.1f} mm outside the body")
                 continue
             ax = int(np.argmax(np.abs(d)))
+            if abs(d[ax]) < 0.999:  # an angled port (45° bend, wye) need not touch the bounding box
+                continue
             face = hi[ax] if d[ax] > 0 else lo[ax]
             if abs(p[ax] - face) > tol:
                 problems.append(f"{t.Name}: port {port.Name} is not on the outer face it points to "

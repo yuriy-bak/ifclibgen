@@ -1,0 +1,557 @@
+"""Ducts: segment types made on the fly by size, parametric fittings.
+
+- Duct type: finds or creates an IfcDuctSegmentType of the given section
+  (rectangular W x H or round D) and makes it the active type, so Bonsai draws
+  it with Shift+A or along edges.
+- Fitting at cursor: any fitting of ifclibgen.fittings with typed-in sizes,
+  placed at the 3D cursor in the cursor's orientation.
+- Fitting from selection: two selected duct segments decide the fitting.
+  Ends meeting at an angle -> Bonsai's Add Bend; parallel in line -> Bonsai's
+  Add Transition; the end of one on the side of the other -> a tee (the main
+  is split) or a tap (the main stays whole). Segments are trimmed and ports
+  connected.
+
+The same sizes give the same type (stable GlobalId), so types are reused.
+"""
+
+import math
+
+import bpy
+from mathutils import Matrix, Vector
+
+SEGMENT_CLASS = "IfcDuctSegmentType"
+MATERIAL = "Galvanised Steel"
+TOL = 0.005  # m
+
+
+def _bonsai():
+    try:
+        import bonsai.tool as tool
+    except ImportError:
+        return None
+    return tool if tool.Ifc.get() else None
+
+
+def _scale(ifc):
+    import ifcopenshell.util.unit
+    return ifcopenshell.util.unit.calculate_unit_scale(ifc)  # metres per project unit
+
+
+# --------------------------------------------------------------------------
+# segment types
+
+
+def section_name(sec):
+    return f"Duct Round {sec.label()[1:]}" if sec.shape == "round" else f"Duct Rect {sec.label()}"
+
+
+def profile_section(profile, scale):
+    """IFC profile -> fittings.Section in mm (None for other profile kinds)."""
+    from .ifclibgen.fittings import Section
+    mm = scale * 1000
+    if profile.is_a("IfcCircleProfileDef"):
+        return Section.round(round(profile.Radius * 2 * mm, 2))
+    if profile.is_a("IfcRectangleProfileDef"):
+        return Section.rect(round(profile.XDim * mm, 2), round(profile.YDim * mm, 2))
+    return None
+
+
+def find_segment_type(tool, sec):
+    import ifcopenshell.util.element
+    ifc = tool.Ifc.get()
+    scale = _scale(ifc)
+    for t in ifc.by_type(SEGMENT_CLASS):
+        m = ifcopenshell.util.element.get_material(t)
+        if not m or not m.is_a("IfcMaterialProfileSet") or len(m.MaterialProfiles or []) != 1:
+            continue
+        p = m.MaterialProfiles[0].Profile
+        s = p and profile_section(p, scale)
+        if s and s.shape == sec.shape and abs(s.width - sec.width) < 0.05 and abs(s.height - sec.height) < 0.05:
+            return t
+    return None
+
+
+def ensure_segment_type(tool, sec, material_name=MATERIAL):
+    """Existing IfcDuctSegmentType of this section, or a new one (profile set + material)."""
+    t = find_segment_type(tool, sec)
+    if t:
+        return t, False
+    import bonsai.core.root
+    import ifcopenshell.api.material
+    ifc = tool.Ifc.get()
+    k = 0.001 / _scale(ifc)  # mm -> project units
+    name = section_name(sec)
+    obj = bpy.data.objects.new(name, None)
+    element = bonsai.core.root.assign_class(
+        tool.Ifc, tool.Collector, tool.Root, obj=obj, ifc_class=SEGMENT_CLASS,
+        predefined_type="RIGIDSEGMENT", should_add_representation=False)
+    element.Name = name
+    material = next((m for m in ifc.by_type("IfcMaterial") if m.Name == material_name), None)
+    if material is None:
+        material = ifcopenshell.api.material.add_material(ifc, name=material_name, category="steel")
+    if sec.shape == "round":
+        profile = ifc.create_entity("IfcCircleProfileDef", ProfileName=name, ProfileType="AREA", Radius=sec.d / 2 * k)
+    else:
+        profile = ifc.create_entity("IfcRectangleProfileDef", ProfileName=name, ProfileType="AREA",
+                                    XDim=sec.w * k, YDim=sec.h * k)
+    rel = ifcopenshell.api.material.assign_material(ifc, products=[element], type="IfcMaterialProfileSet")
+    profile_set = rel.RelatingMaterial
+    profile_set.Name = name
+    mp = ifcopenshell.api.material.add_profile(ifc, profile_set=profile_set, material=material)
+    ifcopenshell.api.material.assign_profile(ifc, material_profile=mp, profile=profile)
+    return element, True
+
+
+def make_active_type(tool, element):
+    props = tool.Model.get_model_props()
+    try:
+        props.ifc_class = SEGMENT_CLASS
+        props.relating_type_id = str(element.id())
+    except TypeError:
+        # the enum items are cached: refresh Bonsai's authoring data and retry
+        from bonsai.bim.module.model.data import AuthoringData
+        AuthoringData.load()
+        props.ifc_class = SEGMENT_CLASS
+        AuthoringData.load()
+        props.relating_type_id = str(element.id())
+
+
+# --------------------------------------------------------------------------
+# fitting types in the project
+
+
+def ensure_fitting_type(tool, pkg):
+    """The package's fitting type in the open project: reused by GlobalId, or appended."""
+    from bonsai.bim.ifc import IfcStore
+    from .ifclibgen import fittings
+    from .ifclibgen.core import stable_guid
+    from .ifclibgen.update import in_project_units
+    ifc = tool.Ifc.get()
+    guid = stable_guid(pkg.source, pkg.types[0].name)
+    try:
+        return ifc.by_guid(guid), False
+    except RuntimeError:
+        pass
+    lib, _ = fittings.library(pkg)
+    lib = in_project_units(lib, ifc)
+    old = IfcStore.library_file
+    IfcStore.library_file = lib
+    try:
+        bpy.ops.bim.append_library_element(definition=lib.by_guid(guid).id(), prop_index=0)
+    finally:
+        IfcStore.library_file = old
+    return ifc.by_guid(guid), True
+
+
+def place_fitting(tool, context, fitting_type, matrix):
+    """New occurrence of the type with its local frame at `matrix` (Blender world, metres)."""
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.ops.bim.add_occurrence(relating_type_id=fitting_type.id())
+    obj = context.active_object
+    element = tool.Ifc.get_entity(obj) if obj else None
+    if element is None or not element.is_a("IfcDuctFitting"):
+        raise RuntimeError("Bonsai did not create the fitting occurrence")
+    obj.matrix_world = matrix
+    context.view_layer.update()
+    bpy.ops.bim.edit_object_placement(obj=obj.name)
+    return obj, element
+
+
+def port_world(tool, port):
+    obj = tool.Ifc.get_object(port)
+    if obj is not None:
+        return obj.matrix_world.translation.copy()
+    import numpy as np
+    import ifcopenshell.util.placement
+    m = ifcopenshell.util.placement.get_placement(port.ObjectPlacement, should_return_si=True)
+    return Vector(np.asarray(m)[:3, 3])
+
+
+def connect_nearest(tool, element_ports, other_ports, max_dist=0.05):
+    """Connect each port to the nearest free port of the other list (within max_dist)."""
+    done = []
+    for p in element_ports:
+        pw = port_world(tool, p)
+        best, bd = None, max_dist
+        for q in other_ports:
+            d = (port_world(tool, q) - pw).length
+            if d < bd:
+                best, bd = q, d
+        if best is None:
+            continue
+        for x in (p, best):
+            if tool.System.get_connected_port(x) is not None:
+                tool.Ifc.run("system.disconnect_port", port=x)
+        tool.Ifc.run("system.connect_port", port1=p, port2=best, direction="NOTDEFINED")
+        done.append((p, best))
+    return done
+
+
+# --------------------------------------------------------------------------
+# segments in the scene
+
+
+class Seg:
+    """A duct segment object: axis, direction, section and local axes."""
+
+    def __init__(self, tool, obj):
+        self.obj = obj
+        self.element = tool.Ifc.get_entity(obj)
+        ifc = tool.Ifc.get()
+        profile = tool.Model.get_flow_segment_profile(self.element)
+        self.section = profile_section(profile, _scale(ifc)) if profile else None
+        self.start, self.end = tool.Model.get_flow_segment_axis(obj)
+        self.length = (self.end - self.start).length
+        self.dir = (self.end - self.start).normalized()
+        m = obj.matrix_world.to_3x3().normalized()
+        self.x, self.y = m.col[0].normalized(), m.col[1].normalized()
+
+    def extents(self, v):
+        """(size along v, size across v and the axis) in mm, v perpendicular to the axis."""
+        s = self.section
+        if s.shape == "round":
+            return s.d, s.d
+        along = abs(v.dot(self.x)) * s.w + abs(v.dot(self.y)) * s.h
+        across = abs(v.dot(self.x)) * s.h + abs(v.dot(self.y)) * s.w
+        return along, across
+
+    def oriented(self, v):
+        """Section whose width lies along v (v perpendicular to the axis)."""
+        from .ifclibgen.fittings import Section
+        if self.section.shape == "round":
+            return self.section
+        a, b = self.extents(v)
+        return Section.rect(round(a, 2), round(b, 2))
+
+    def project(self, p):
+        """(distance along the axis from start, foot point, perpendicular vector from axis to p)."""
+        t = (p - self.start).dot(self.dir)
+        foot = self.start + self.dir * t
+        return t, foot, p - foot
+
+
+def segments(tool, objs):
+    out = []
+    for o in objs:
+        el = tool.Ifc.get_entity(o)
+        if el is not None and el.is_a("IfcDuctSegment"):
+            s = Seg(tool, o)
+            if s.section is not None:
+                out.append(s)
+    return out
+
+
+def classify(a, b):
+    """('bend'|'transition'|'junction', main, branch, branch_end_point) for two segments."""
+    parallel = abs(a.dir.dot(b.dir)) > 0.9999
+    for main, branch in ((a, b), (b, a)):
+        for p in (branch.start, branch.end):
+            t, foot, perp = main.project(p)
+            reach = max(main.section.width, main.section.height) / 2000 + TOL
+            if not parallel and TOL < t < main.length - TOL and perp.length <= reach:
+                return "junction", main, branch, p
+    if parallel:
+        return "transition", a, b, None
+    return "bend", a, b, None
+
+
+def trim_to(tool, seg, near_point, target):
+    """Move the end of seg that is nearest near_point to target (on the axis)."""
+    from bonsai.bim.module.model.profile import DumbProfileJoiner
+    connection = "ATEND" if (seg.end - near_point).length < (seg.start - near_point).length else "ATSTART"
+    DumbProfileJoiner().join_E(seg.obj, target, connection=connection)
+
+
+def segment_ports(tool, element):
+    return list(tool.System.get_ports(element))
+
+
+def frame_matrix(origin, x, y):
+    x = x.normalized()
+    y = (y - y.dot(x) * x).normalized()
+    z = x.cross(y)
+    m = Matrix.Identity(4)
+    for i in range(3):
+        m[i][0], m[i][1], m[i][2], m[i][3] = x[i], y[i], z[i], origin[i]
+    return m
+
+
+def junction(op, tool, context, main, branch, end_point, mode, collar_mm):
+    """Tee (main split) or tap (main whole) where branch's end meets main's side."""
+    from .ifclibgen import fittings
+    t, foot, _ = main.project(end_point)
+    other = branch.start if (branch.end - end_point).length < 1e-6 else branch.end
+    bdir = (other - end_point).normalized()  # from the main outwards
+    x = main.dir.copy()
+    if bdir.dot(x) < -1e-6:
+        x = -x
+    yv = bdir - bdir.dot(x) * x
+    if yv.length < 1e-6:
+        raise ValueError("the branch runs along the main")
+    yv.normalize()
+    angle = math.degrees(x.angle(bdir))
+    angle = round(angle * 2) / 2
+    main_sec = main.oriented(yv)
+    z = x.cross(yv)
+    branch_sec = branch.oriented(branch.x if branch.section.shape == "round" else _perp_in(branch, z))
+    if mode == "TAP":
+        pkg = fittings.tap(main_sec, branch_sec, angle=angle, collar=collar_mm)
+        origin = foot
+    else:
+        pkg = fittings.tee(main_sec, branch_sec, angle=angle, collar=collar_mm)
+        xc = pkg.types[0].params["BranchAxisX"] / 1000
+        origin = foot - x * xc
+    ftype, _ = ensure_fitting_type(tool, pkg)
+    matrix = frame_matrix(origin, x, yv)
+    td = pkg.types[0]
+    ports_local = {p["name"]: Vector(p["at"]) / 1000 for p in td.ports}
+    world = {k: matrix @ v for k, v in ports_local.items()}
+
+    # trim the branch back to the fitting's branch port
+    trim_to(tool, branch, end_point, world["Branch"])
+    affected = [branch.element]
+    if mode == "TEE":
+        from bonsai.bim.module.model.mep import split_mep_segment
+        lm = td.params["MainLength"] / 1000
+        inlet, outlet = world["Inlet"], world["Outlet"]
+        # split the main at the tee centre, then pull both halves back to the tee ends
+        cut = (foot - main.start).dot(main.dir)
+        new_obj = split_mep_segment(main.obj, cut)
+        if new_obj is None:
+            raise ValueError("the tee does not fit on the main")
+        first = Seg(tool, main.obj)
+        second = Seg(tool, new_obj)
+        a_end, b_end = (inlet, outlet) if (inlet - main.start).length < (outlet - main.start).length else (outlet, inlet)
+        for s, target in ((first, a_end), (second, b_end)):
+            p = foot  # the cut point is the end of each half that faces the tee
+            for port in segment_ports(tool, s.element):
+                c = tool.System.get_connected_port(port)
+                if c is not None and c in segment_ports(tool, (second if s is first else first).element):
+                    tool.Ifc.run("system.disconnect_port", port=port)
+            trim_to(tool, s, p, target)
+            affected.append(s.element)
+        if lm <= 0:
+            raise ValueError("bad tee length")
+    obj, element = place_fitting(tool, context, ftype, matrix)
+    context.view_layer.update()
+    seg_ports = [p for e in affected for p in segment_ports(tool, e)]
+    connected = connect_nearest(tool, segment_ports(tool, element), seg_ports)
+    return obj, pkg.types[0].name, len(connected)
+
+
+def _perp_in(seg, z):
+    """Unit vector across seg's axis that is perpendicular to z (the fitting's width axis)."""
+    v = seg.dir.cross(z)
+    return v.normalized() if v.length > 1e-6 else seg.x
+
+
+# --------------------------------------------------------------------------
+# operators
+
+
+def _section(props, prefix=""):
+    from .ifclibgen.fittings import Section
+    shape = getattr(props, prefix + "shape")
+    if shape == "ROUND":
+        return Section.round(getattr(props, prefix + "d"))
+    return Section.rect(getattr(props, prefix + "w"), getattr(props, prefix + "h"))
+
+
+class IFCLIB_OT_duct_type(bpy.types.Operator):
+    """Find or create the duct segment type of this size and make it the active type: then draw with Shift+A"""
+    bl_idname = "ifclib.duct_type"
+    bl_label = "Use Duct Type"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None
+
+    def execute(self, context):
+        tool = _bonsai()
+        sec = _section(context.scene.ifclib_duct)
+        element, created = ensure_segment_type(tool, sec, context.scene.ifclib_duct.material or MATERIAL)
+        make_active_type(tool, element)
+        self.report({"INFO"}, f"{element.Name} {'created' if created else 'found'} and active: draw with Shift+A")
+        return {"FINISHED"}
+
+
+KIND_ITEMS = [
+    ("BEND", "Bend", "Bend at an angle"),
+    ("TRANSITION", "Transition", "Change of size, with optional offset"),
+    ("TEE", "Tee", "Main with a branch"),
+    ("TAP", "Tap", "Branch into a whole main"),
+    ("CAP", "Cap", "End cap"),
+]
+SHAPE_ITEMS = [("RECT", "Rect", "Rectangular W x H"), ("ROUND", "Round", "Round D")]
+
+
+def _size_props(prefix, label, w=250.0, h=300.0, d=160.0):
+    return {
+        prefix + "shape": bpy.props.EnumProperty(name=label, items=SHAPE_ITEMS),
+        prefix + "w": bpy.props.FloatProperty(name="W", default=w, min=10, description="Width, mm"),
+        prefix + "h": bpy.props.FloatProperty(name="H", default=h, min=10, description="Height, mm"),
+        prefix + "d": bpy.props.FloatProperty(name="D", default=d, min=10, description="Diameter, mm"),
+    }
+
+
+class IFCLIB_OT_add_fitting(bpy.types.Operator):
+    """Add a duct fitting with these sizes at the 3D cursor (inlet at the cursor, along the cursor's X)"""
+    bl_idname = "ifclib.add_fitting"
+    bl_label = "Add Fitting at Cursor"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kind: bpy.props.EnumProperty(name="Kind", items=KIND_ITEMS)
+    angle: bpy.props.FloatProperty(name="Angle", default=90, min=1, max=179, description="Degrees")
+    radius: bpy.props.FloatProperty(name="Radius", default=0, min=0, description="Bend centre-line radius, mm (0 = auto)")
+    up: bpy.props.BoolProperty(name="Bend over height", description="Turn up/down instead of sideways")
+    length: bpy.props.FloatProperty(name="Length", default=0, min=0, description="Transition length, mm (0 = auto)")
+    offset_w: bpy.props.FloatProperty(name="Offset W", default=0, description="Outlet offset along the width, mm")
+    offset_h: bpy.props.FloatProperty(name="Offset H", default=0, description="Outlet offset along the height, mm")
+    __annotations__.update(_size_props("a_", "Inlet / Main"))
+    __annotations__.update(_size_props("b_", "Outlet / Branch", 250, 250, 160))
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        lay = self.layout
+        lay.prop(self, "kind")
+        draw_size(lay, self, "a_")
+        if self.kind in ("TRANSITION", "TEE", "TAP"):
+            draw_size(lay, self, "b_")
+        if self.kind in ("BEND", "TEE", "TAP"):
+            lay.prop(self, "angle")
+        if self.kind == "BEND":
+            lay.prop(self, "radius")
+            lay.prop(self, "up")
+        if self.kind == "TRANSITION":
+            lay.prop(self, "length")
+            row = lay.row(align=True)
+            row.prop(self, "offset_w")
+            row.prop(self, "offset_h")
+
+    def package(self):
+        from .ifclibgen import fittings
+        a, b = _section(self, "a_"), _section(self, "b_")
+        if self.kind == "BEND":
+            return fittings.bend(a, self.angle, self.radius or None, plane="height" if self.up else "width")
+        if self.kind == "TRANSITION":
+            return fittings.transition(a, b, self.length or None, self.offset_w, self.offset_h)
+        if self.kind == "TEE":
+            return fittings.tee(a, b, min(self.angle, 90))
+        if self.kind == "TAP":
+            return fittings.tap(a, b, self.angle)
+        return fittings.cap(a)
+
+    def execute(self, context):
+        tool = _bonsai()
+        try:
+            pkg = self.package()
+            ftype, _ = ensure_fitting_type(tool, pkg)
+            cursor = context.scene.cursor.matrix.copy()
+            obj, _ = place_fitting(tool, context, ftype, cursor)
+        except Exception as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{pkg.types[0].name} added")
+        return {"FINISHED"}
+
+
+def draw_size(lay, props, prefix):
+    row = lay.row(align=True)
+    row.prop(props, prefix + "shape", text="")
+    if getattr(props, prefix + "shape") == "ROUND":
+        row.prop(props, prefix + "d")
+    else:
+        row.prop(props, prefix + "w")
+        row.prop(props, prefix + "h")
+
+
+class IFCLIB_OT_fitting_from_selection(bpy.types.Operator):
+    """Join two selected duct segments with the fitting their position calls for:
+bend (ends at an angle), transition (in line), tee or tap (end of one on the side of the other)"""
+    bl_idname = "ifclib.fitting_from_selection"
+    bl_label = "Insert Fitting"
+    bl_options = {"REGISTER", "UNDO"}
+
+    junction: bpy.props.EnumProperty(
+        name="Junction", items=[("TEE", "Tee", "Split the main and insert a tee"),
+                                ("TAP", "Tap", "Keep the main whole and insert a tap")])
+    radius: bpy.props.FloatProperty(name="Bend Radius", default=0, min=0, subtype="DISTANCE",
+                                    description="Bend inner radius (0 = width of the duct)")
+    collar: bpy.props.FloatProperty(name="Collar", default=0.05, min=0, subtype="DISTANCE",
+                                    description="Straight ends of the fitting and of tee/tap branches")
+
+    @classmethod
+    def poll(cls, context):
+        return _bonsai() is not None and len(context.selected_objects) == 2
+
+    def execute(self, context):
+        tool = _bonsai()
+        segs = segments(tool, context.selected_objects)
+        if len(segs) != 2:
+            self.report({"ERROR"}, "Select two duct segments")
+            return {"CANCELLED"}
+        kind, a, b, end_point = classify(*segs)
+        try:
+            if kind == "bend":
+                w = max(a.section.width, a.section.height) / 1000
+                r = self.radius or w
+                bpy.ops.bim.mep_add_bend(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
+                                         radius=r, start_length=self.collar, end_length=self.collar)
+                self.report({"INFO"}, "Bend added (Bonsai Add Bend)")
+            elif kind == "transition":
+                bpy.ops.bim.mep_add_transition(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
+                                               start_length=self.collar, end_length=self.collar)
+                self.report({"INFO"}, "Transition added (Bonsai Add Transition)")
+            else:
+                obj, name, n = junction(self, tool, context, a, b, end_point, self.junction, self.collar * 1000)
+                self.report({"INFO"}, f"{name}: {n} port(s) connected")
+        except Exception as e:
+            self.report({"ERROR"}, f"{type(e).__name__}: {e}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class IFCLIB_PG_duct(bpy.types.PropertyGroup):
+    __annotations__ = dict(_size_props("", "Section"))
+    __annotations__["material"] = bpy.props.StringProperty(name="Material", default=MATERIAL)
+
+
+class IFCLIB_PT_ducts(bpy.types.Panel):
+    bl_label = "Ducts"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "IFC Lib"
+    bl_parent_id = "IFCLIB_PT_main"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        lay = self.layout
+        if _bonsai() is None:
+            lay.label(text="Open an IFC project in Bonsai", icon="INFO")
+            return
+        p = context.scene.ifclib_duct
+        draw_size(lay, p, "")
+        lay.prop(p, "material")
+        lay.operator("ifclib.duct_type", icon="MOD_LENGTH")
+        lay.separator()
+        lay.operator("ifclib.fitting_from_selection", icon="AUTOMERGE_ON")
+        lay.operator("ifclib.add_fitting", icon="PIVOT_CURSOR")
+
+
+classes = [IFCLIB_PG_duct, IFCLIB_OT_duct_type, IFCLIB_OT_add_fitting, IFCLIB_OT_fitting_from_selection,
+           IFCLIB_PT_ducts]
+
+
+def register():
+    bpy.types.Scene.ifclib_duct = bpy.props.PointerProperty(type=IFCLIB_PG_duct)
+
+
+def unregister():
+    del bpy.types.Scene.ifclib_duct

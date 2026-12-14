@@ -12,6 +12,10 @@ Templates as package folders (the format FreeCAD/Blender write):
     python -m ifclibgen pack -o out/packages/
 Build from package folders too (with or without templates):
     python -m ifclibgen build --split -o out/lib/ --packages out/packages/ --no-templates
+Duct fittings (sizes as 250x300 or 160; see ifclibgen/fittings.py for every parameter):
+    python -m ifclibgen fitting bend section=250x300 angle=45 -o out/bend.ifc
+    python -m ifclibgen fitting transition inlet=400x250 outlet=200 offset_h=-25 -o out/tr.ifc
+    python -m ifclibgen fitting tee main=250x300 branch=160 -o out/tee.ifc
 Check a built file:
     python -m ifclibgen check out/library.ifc
 """
@@ -55,6 +59,10 @@ def main(argv=None):
     o.add_argument("template")
     o.add_argument("params", nargs="*")
     o.add_argument("-o", "--out", required=True)
+    t = sub.add_parser("fitting")
+    t.add_argument("kind", choices=["bend", "transition", "tee", "tap", "cap"])
+    t.add_argument("params", nargs="*")
+    t.add_argument("-o", "--out", required=True)
     c = sub.add_parser("check")
     c.add_argument("file")
     a = ap.parse_args(argv)
@@ -73,6 +81,13 @@ def main(argv=None):
         elif a.cmd == "one":
             lib, elem = core.build_one(a.templates, a.template, _kv(a.params), a.out)
             print(f"{elem.Name} -> {a.out}")
+        elif a.cmd == "fitting":
+            from . import fittings
+            pkg = fittings.KINDS[a.kind](**fittings.kwargs(a.params))
+            f, elem = fittings.library(pkg)
+            os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+            f.write(a.out)
+            print(f"{elem.Name} -> {a.out}")
         elif a.cmd == "check":
             from .check import check_file
             problems = check_file(a.file)
@@ -80,7 +95,7 @@ def main(argv=None):
                 print(p)
             print(f"{len(problems)} problem(s)")
             return 1 if problems else 0
-    except ExprError as e:
+    except (ExprError, ValueError, TypeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     return 0
