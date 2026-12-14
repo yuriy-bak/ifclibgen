@@ -19,13 +19,13 @@ Needs Bonsai for everything that touches the open IFC project.
 
 import bpy
 
-from . import dock, ducts, mesh_type, props, systems_ui, ui, update_types
+from . import dock, ducts, mesh_type, props, systems_ui, terminals, ui, update_types
 
 classes = []
 
 
 def register():
-    classes[:] = props.classes + dock.make_classes() + mesh_type.classes + ui.classes + update_types.classes + ducts.classes + systems_ui.classes
+    classes[:] = props.classes + dock.make_classes() + mesh_type.classes + ui.classes + update_types.classes + ducts.classes + terminals.classes + systems_ui.classes
     for c in classes:
         bpy.utils.register_class(c)
     props.register()
