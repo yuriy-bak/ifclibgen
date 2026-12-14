@@ -5,6 +5,7 @@ import numpy as np
 import ifcopenshell
 import ifcopenshell.geom
 import ifcopenshell.util.placement
+import ifcopenshell.util.element
 import ifcopenshell.util.system
 import ifcopenshell.validate
 
@@ -77,6 +78,8 @@ def check_file(path, tol=1.0):
             problems.append(f"{t.Name}: no geometry")
             continue
         lo, hi = v.min(0), v.max(0)
+        # parts that go inside the ducts (nipples, inserts): ports at the duct ends, inside the body
+        inside = bool((ifcopenshell.util.element.get_pset(t, "LibGen_Installation") or {}).get("PortsInsideBody"))
         for port in ifcopenshell.util.system.get_ports(t):
             m = _local_placement(port.ObjectPlacement)
             p, d = m[:3, 3], m[:3, 2]
@@ -86,7 +89,7 @@ def check_file(path, tol=1.0):
                 problems.append(f"{t.Name}: port {port.Name} is {np.linalg.norm(out_of_box):.1f} mm outside the body")
                 continue
             ax = int(np.argmax(np.abs(d)))
-            if abs(d[ax]) < 0.999:  # an angled port (45° bend, wye) need not touch the bounding box
+            if inside or abs(d[ax]) < 0.999:  # an angled port (45° bend, wye) need not touch the bounding box
                 continue
             face = hi[ax] if d[ax] > 0 else lo[ax]
             if abs(p[ax] - face) > tol:

@@ -488,7 +488,8 @@ def _resolve(choice):
     return os.path.join(library_dir(), fn), gid
 
 
-INLINE_CLASSES = ("IfcDamperType", "IfcDuctSilencerType", "IfcFilterType", "IfcFlowMeterType")
+INLINE_CLASSES = ("IfcDamperType", "IfcDuctSilencerType", "IfcFilterType", "IfcFlowMeterType",
+                  "IfcAirTerminalBoxType")
 
 
 class IFCLIB_OT_insert_damper(bpy.types.Operator):
@@ -504,6 +505,10 @@ the list shows types whose ports fit this duct size"""
                                    items=[("CENTER", "Centre", ""), ("END", "Edge", "")])
     flip: bpy.props.BoolProperty(name="Other Side")
     turn: bpy.props.BoolProperty(name="Turn 180°", description="Turn the damper around the duct axis")
+    reverse: bpy.props.BoolProperty(name="Reverse", description="Inlet and outlet the other way round along "
+                                                               "the duct (flow direction)")
+    offset: bpy.props.FloatProperty(name="Offset", subtype="DISTANCE", default=0.0,
+                                    description="Move along the duct from the cursor (Edge: away from it)")
 
     @classmethod
     def poll(cls, context):
@@ -520,7 +525,10 @@ the list shows types whose ports fit this duct size"""
         row.prop(self, "anchor", expand=True)
         if self.anchor == "END":
             row.prop(self, "flip", toggle=True)
-        lay.prop(self, "turn")
+        lay.prop(self, "offset")
+        row = lay.row(align=True)
+        row.prop(self, "reverse", toggle=True)
+        row.prop(self, "turn", toggle=True)
 
     def execute(self, context):
         tool = _bonsai()
@@ -533,30 +541,38 @@ the list shows types whose ports fit this duct size"""
             path, gid = _resolve(self.choice)
             t = ensure_library_type(tool, path, gid)
             obj, n = insert_library_inline(tool, context, seg, t, context.scene.cursor.location.copy(),
-                                           self.anchor, self.flip, self.turn)
+                                           self.anchor, self.flip, self.turn, self.reverse, self.offset)
         except Exception as e:
             self.report({"ERROR"}, str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}")
             return {"CANCELLED"}
-        self.report({"INFO"}, f"{t.Name}: {n} port(s) connected")
+        warn = straight_warning(tool, tool.Ifc.get_entity(obj), t)
+        if warn:
+            self.report({"WARNING"}, f"{t.Name}: {warn} (F9: Offset)")
+        else:
+            self.report({"INFO"}, f"{t.Name}: {n} port(s) connected")
         return {"FINISHED"}
 
 
-def insert_library_inline(tool, context, seg, t, at_point, anchor="CENTER", flip=False, turn=False):
-    """A two-port type into seg at at_point (its ports along the duct axis)."""
+def insert_library_inline(tool, context, seg, t, at_point, anchor="CENTER", flip=False, turn=False,
+                          reverse=False, offset=0.0):
+    """A two-port type into seg at at_point (its ports along the duct axis); reverse = the other way
+    round along the duct (inlet and outlet swapped), offset (m) moves it along the duct."""
     unit = _scale(tool.Ifc.get())
     ports = type_ports(t, unit)
     if len(ports) != 2:
         raise ValueError(f"{t.Name} needs exactly two ports")
     (_, ma, _), (_, mb, _) = ports
+    if reverse:
+        ma, mb = mb, ma
     a, b = Vector(ma[:3, 3]), Vector(mb[:3, 3])
     total = (b - a).length
     if total < 1e-6:
         raise ValueError(f"{t.Name}: its ports are at one point")
     tpos, _, _ = seg.project(at_point)
     if anchor == "CENTER":
-        tc = tpos
+        tc = tpos + offset
     else:
-        sides = [tpos + total / 2, tpos - total / 2]
+        sides = [tpos + offset + total / 2, tpos - offset - total / 2]
         sides.sort(key=lambda c: -min(c, seg.length - c))
         tc = sides[1] if flip else sides[0]
     lo, hi = total / 2, seg.length - total / 2
@@ -589,6 +605,60 @@ def insert_library_inline(tool, context, seg, t, at_point, anchor="CENTER", flip
     from .systems_ui import adopt
     adopt(tool, [element] + affected)
     return obj, len(connected)
+
+
+def min_straight(t):
+    """Required straight duct on both sides of this type, mm (pset LibGen_Installation), or 0."""
+    import ifcopenshell.util.element
+    ps = ifcopenshell.util.element.get_pset(t, "LibGen_Installation") or {}
+    return float(ps.get("MinStraightLength") or 0)
+
+
+def straight_runs(tool, element, limit=20):
+    """[(port name, straight length m, what ends it)] from each port of element along the ducts
+    until a fitting, another product or a free end (collinear duct segments are added up).
+    Measured from the element's body: parts inside the duct (an insert, a nipple) count."""
+    import ifcopenshell.util.system
+    out = []
+    obj = tool.Ifc.get_object(element)
+    corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box] if obj is not None else []
+    for port in tool.System.get_ports(element):
+        pw = port_world(tool, port)
+        _, out_dir, _ = port_frame(tool, element, port)
+        reach = max([(c - pw).dot(out_dir) for c in corners] + [0.0])  # body beyond the port, m
+        total, cur_port, why = -reach, port, "free end"
+        prev_dir = None
+        for _ in range(limit):
+            c = tool.System.get_connected_port(cur_port)
+            if c is None:
+                why = "free end"
+                break
+            nxt = ifcopenshell.util.system.get_port_element(c)
+            if not nxt.is_a("IfcDuctSegment") or tool.Ifc.get_object(nxt) is None:
+                why = nxt.Name or nxt.is_a()
+                break
+            seg = Seg(tool, tool.Ifc.get_object(nxt))
+            if prev_dir is not None and abs(seg.dir.dot(prev_dir)) < 0.9999:
+                why = nxt.Name or "a turn"
+                break
+            total += seg.length
+            prev_dir = seg.dir
+            here = port_world(tool, c)
+            others = [p for p in tool.System.get_ports(nxt) if p != c]
+            if not others:
+                break
+            cur_port = max(others, key=lambda p: (port_world(tool, p) - here).length)
+        out.append((port.Name or "port", max(total, 0.0), why))
+    return out
+
+
+def straight_warning(tool, element, t):
+    need = min_straight(t)
+    if not need:
+        return ""
+    short = [f"{why} {length * 1000:.0f} mm" for _, length, why in straight_runs(tool, element)
+             if why != "free end" and length * 1000 < need - 0.5]
+    return f"closer than {need:.0f} mm to: " + ", ".join(short) if short else ""
 
 
 # --------------------------------------------------------------------------
