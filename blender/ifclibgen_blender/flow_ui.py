@@ -361,12 +361,21 @@ way round; the duct on both sides follows"""
             if el2 is None:
                 failed.append(f"{el.Name}: not in a straight duct, turn it by hand")
                 continue
+            was_main = fl.device_toward_main(el)
             try:
                 inline_ui.transform(tool, context, el, conns, "REVERSE")
             except refit.RefitError as e:
                 failed.append(f"{el.Name}: {e}")
                 continue
             fl.sync(el)
+            if was_main is not None:
+                # turning it round moves the device (VFL) to the other end: keep it where it was
+                from .terminals import put_device_side
+                try:
+                    put_device_side(tool, context, el, was_main)
+                    fl.sync(el)
+                except refit.RefitError as e:
+                    warns.append(f"{el.Name}: device side not kept ({e})")
             fixed.append(el)
             w = straight_warning(tool, el, ifcopenshell.util.element.get_type(el))
             if w:

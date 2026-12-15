@@ -13,6 +13,7 @@ import math
 import os
 
 import bpy
+import ifcopenshell.util.element
 import numpy as np
 from mathutils import Matrix, Vector
 
@@ -510,6 +511,11 @@ the list shows types whose ports fit this duct size"""
                                                                "the flow is not set)")
     offset: bpy.props.FloatProperty(name="Offset", subtype="DISTANCE", default=0.0,
                                     description="Move along the duct from the cursor (Edge: away from it)")
+    device_side: bpy.props.EnumProperty(
+        name="Device", default="MAIN",
+        items=[("MAIN", "Toward Main", "The device (e.g. the VFL) on the main duct side, the joint on the "
+                                       "terminal side, where there is no pressure"),
+               ("TERMINAL", "Toward Terminal", "The device on the terminal side")])
 
     @classmethod
     def poll(cls, context):
@@ -530,6 +536,13 @@ the list shows types whose ports fit this duct size"""
         row = lay.row(align=True)
         row.prop(self, "reverse", toggle=True)
         row.prop(self, "turn", toggle=True)
+        try:
+            from .ifclibgen import flow
+            path, gid = _resolve(self.choice)
+            if flow.side_param(library_file(path).by_guid(gid)):
+                lay.row(align=True).prop(self, "device_side", expand=True)
+        except Exception:
+            pass
 
     def execute(self, context):
         tool = _bonsai()
@@ -546,7 +559,14 @@ the list shows types whose ports fit this duct size"""
         except Exception as e:
             self.report({"ERROR"}, str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}")
             return {"CANCELLED"}
-        warn = straight_warning(tool, tool.Ifc.get_entity(obj), t)
+        el = tool.Ifc.get_entity(obj)
+        try:
+            if put_device_side(tool, context, el, self.device_side == "MAIN") is None:
+                self.report({"WARNING"}, f"{t.Name}: no type with the device on the other side in the library")
+        except Exception as e:
+            self.report({"WARNING"}, f"Device side not changed: {e}")
+        t = ifcopenshell.util.element.get_type(el) or t
+        warn = straight_warning(tool, el, t)
         if warn:
             self.report({"WARNING"}, f"{t.Name}: {warn} (F9: Offset)")
         else:
@@ -630,6 +650,37 @@ def insert_library_inline(tool, context, seg, t, at_point, anchor="CENTER", flip
     from .systems_ui import adopt
     adopt(tool, [element] + affected)
     return obj, len(connected)
+
+
+def side_sibling_type(tool, t):
+    """The type with the device on the other side (project first, else from the library)."""
+    from .ifclibgen import flow
+    ifc = tool.Ifc.get()
+    sib = flow.side_sibling(t, ifc.by_type(t.is_a()))
+    if sib is not None:
+        return sib
+    for path, gid, name, cls, pre, et in library_types((t.is_a(),)):
+        lt = library_file(path).by_guid(gid)
+        if flow.side_sibling(t, [lt]) is not None:
+            return ensure_library_type(tool, path, gid)
+    return None
+
+
+def put_device_side(tool, context, el, toward_main=True):
+    """Put the device of a two-variant product (VFL + nipple) toward the main duct or the
+    terminal by swapping to the other variant; the flow direction stays. Returns True if
+    swapped, False if nothing to do (already there, or the sides are not clear), None if
+    the other variant is missing."""
+    from .ifclibgen import flow
+    from . import refit
+    now = flow.device_toward_main(el)
+    if now is None or now == toward_main:
+        return False
+    sib = side_sibling_type(tool, ifcopenshell.util.element.get_type(el))
+    if sib is None:
+        return None
+    refit.replace(tool, context, el, sib, 0, like_current=True)
+    return True
 
 
 def min_straight(t):

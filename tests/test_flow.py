@@ -63,8 +63,13 @@ class Net:
         self.run("system.assign_system", products=members, system=s)
         return s
 
-    def vfl_type(self):
+    def vfl_type(self, after=None):
         t = self.run("root.create_entity", ifc_class="IfcAirTerminalBoxType", name="VFL 100")
+        if after is not None:
+            ps = self.run("pset.add_pset", product=t, name="LibGen_Parameters")
+            self.run("pset.edit_pset", pset=ps, properties={"Source": "x/vfl", "after": float(after), "D": 100.0})
+            ps = self.run("pset.add_pset", product=t, name="LibGen_Installation")
+            self.run("pset.edit_pset", pset=ps, properties={"SideParam": "after", "SideMatch": "D"})
         for name, x, d in (("Inlet", 0, "SINK"), ("Outlet", 300, "SOURCE")):
             p = self.run("root.create_entity", ifc_class="IfcDistributionPort")
             p.Name, p.FlowDirection = name, d
@@ -242,3 +247,28 @@ def test_plan_arrows():
     vertical = n.seg((0, 0, 0), (0, 0, 3000))
     FL.orient(n.f, vertical, FL.FROM, remember=False)
     assert FL.add_drawing_arrows(n.f, d, [vertical])[0] == []
+
+
+def _branch(t):
+    """main ── tee ── a ── VFL(t) ── b ── terminal"""
+    n = Net()
+    m = n.seg((-2000, 0, 0), (-1000, 0, 0))
+    tee = n.element("IfcDuctFitting", [(-1000, 0, 0), (-1000, 1000, 0), (-1000, -1000, 0)], z=(1, 0, 0))
+    a = n.seg((-1000, 0, 0), (0, 0, 0))
+    v = n.vfl(n.vfl_type(after=t), (0, 0, 0))
+    b = n.seg((300, 0, 0), (1300, 0, 0))
+    term = n.element("IfcAirTerminal", [(1300, 0, 0)])
+    for x, y in ((m, tee), (tee, a), (a, v), (v, b), (b, term)):
+        n.join(x, y)
+    return n, v
+
+
+def test_device_side_toward_main():
+    n = Net()
+    t0, t1 = n.vfl_type(after=0), n.vfl_type(after=1)
+    assert FL.side_sibling(t0, [t0, t1]) == t1 and FL.side_sibling(t1, [t0, t1]) == t0
+    n, v = _branch(0)
+    assert FL.toward(FL.main_port(v)) == "main"
+    assert FL.device_toward_main(v) is True  # body at the Inlet, the Inlet faces the tee
+    n, v = _branch(1)
+    assert FL.device_toward_main(v) is False  # body at the Outlet, toward the terminal

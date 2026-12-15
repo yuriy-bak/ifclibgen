@@ -92,6 +92,43 @@ def transform(tool, context, el, conns, kind, distance=0.0):
     refit.apply_type(tool, context, el, t, world, poses)
 
 
+class IFCLIB_OT_inline_side(bpy.types.Operator):
+    """Put the device (e.g. the VFL) at the other end of the product: toward the main duct
+or toward the terminal (the other variant of the type, the flow direction stays)"""
+    bl_idname = "ifclib.inline_side"
+    bl_label = "Device to Other Side"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        tool, el, _ = inline_of(context)
+        if el is None:
+            return False
+        from .ifclibgen import flow
+        return flow.device_toward_main(el) is not None
+
+    def execute(self, context):
+        from .ifclibgen import flow
+        from .terminals import put_device_side
+        tool, el, _ = inline_of(context)
+        now = flow.device_toward_main(el)
+        try:
+            done = put_device_side(tool, context, el, not now)
+        except refit.RefitError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if done is None:
+            self.report({"ERROR"}, "No type with the device on the other side in the project or library")
+            return {"CANCELLED"}
+        flow.sync(el)
+        obj = tool.Ifc.get_object(el)
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        self.report({"INFO"}, "Device toward the " + ("terminal" if now else "main duct"))
+        return {"FINISHED"}
+
+
 class IFCLIB_OT_inline_edit(bpy.types.Operator):
     """Turn, reverse or move the selected in-line product; the duct on both sides follows"""
     bl_idname = "ifclib.inline_edit"
@@ -163,10 +200,16 @@ def draw(lay, context):
     row.prop(context.scene, "ifclib_inline_move", text="Move")
     op = row.operator("ifclib.inline_edit", text="", icon="FORWARD")
     op.kind, op.distance = "MOVE", context.scene.ifclib_inline_move
+    from .ifclibgen import flow
+    side = flow.device_toward_main(el)
+    if side is not None:
+        row = box.row(align=True)
+        row.label(text="Device toward " + ("the main duct" if side else "the terminal"))
+        row.operator("ifclib.inline_side", text="Other Side", icon="ARROW_LEFTRIGHT")
     box.operator("ifclib.replace_fitting", text="Change Type…", icon="UV_SYNC_SELECT")
 
 
-classes = [IFCLIB_OT_inline_edit]
+classes = [IFCLIB_OT_inline_side, IFCLIB_OT_inline_edit]
 
 
 def register():

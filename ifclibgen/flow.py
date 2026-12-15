@@ -321,6 +321,140 @@ def sync(element):
 
 
 # --------------------------------------------------------------------------
+# main duct or terminal side of an in-line product (e.g. a VFL: the regulator goes on
+# the main duct side, the plug-in joint on the terminal side, where there is no pressure)
+
+SIDE_PSET = "LibGen_Installation"
+SIDE_KEY = "SideParam"  # name of the type parameter: 0 = device at the Inlet, 1 = at the Outlet
+# LibGen_Installation.SideMatch: parameters that must be equal in the two variants ("D")
+
+
+def toward(port, limit=500):
+    """Where the duct beyond this port leads: 'main' (a tee or another junction), 'terminal'
+    (an air terminal at the end), 'free' (an open end) or None (a loop)."""
+    seen = set()
+    q = partner(port)
+    for _ in range(limit):
+        e = port_element(q)
+        if e is None:
+            return "free"
+        if e.id() in seen:
+            return None
+        seen.add(e.id())
+        if is_terminal(e):
+            return "terminal"
+        ps = ports(e)
+        if len(ps) >= 3:
+            return "main"
+        rest = [p for p in ps if p != q]
+        if not rest:
+            return "terminal" if e.is_a("IfcFlowTerminal") else "free"
+        q = partner(rest[0])
+    return None
+
+
+def main_port(element):
+    """The port of a 2-port element that faces the main duct, or None if it is not clear
+    (between two junctions, or nothing joined)."""
+    ps = ports(element)
+    if len(ps) != 2:
+        return None
+    a, b = (toward(p) for p in ps)
+    rank = {"main": 2, "free": 1, "terminal": 0}
+    if a is None or b is None or rank[a] == rank[b]:
+        return None
+    return ps[0] if rank[a] > rank[b] else ps[1]
+
+
+def side_param(t):
+    """(parameter name, value) if the type comes in two variants by side, else None."""
+    if t is None:
+        return None
+    key = (ifcopenshell.util.element.get_pset(t, SIDE_PSET) or {}).get(SIDE_KEY)
+    params = ifcopenshell.util.element.get_pset(t, "LibGen_Parameters") or {}
+    if not key or key not in params:
+        return None
+    return key, int(round(float(params[key])))
+
+
+def device_port(element):
+    """The occurrence port on the side where the device body sits (its type's Inlet for 0,
+    Outlet for 1), or None."""
+    sp = side_param(ifcopenshell.util.element.get_type(element))
+    if sp is None:
+        return None
+    want = SINK if sp[1] == 0 else SOURCE
+    r = roles(element)
+    return next((p for p, d in r.items() if d == want), None)
+
+
+def device_toward_main(element):
+    """True / False, or None when the main side or the device side is unknown."""
+    m, d = main_port(element), device_port(element)
+    if m is None or d is None:
+        return None
+    return m == d
+
+
+def _port_sizes(t):
+    """Type ports as (name, position in mm, size): what must match between the two variants.
+    Sizes may be missing on a copy in a project, positions and names are always there."""
+    unit = ifcopenshell.util.unit.calculate_unit_scale(t.file) * 1000
+    out = []
+    for p in ifcopenshell.util.system.get_ports(t):
+        ps = ifcopenshell.util.element.get_pset(p, "Pset_DistributionPortTypeDuct") or {}
+        at = tuple(round(float(c) * unit, 1) for c in world_matrix(p.ObjectPlacement)[:3, 3])
+        out.append((p.Name or "", at, ps.get("NominalWidth")))
+    return sorted(out, key=str)
+
+
+def _same_ports(a, b):
+    pa, pb = _port_sizes(a), _port_sizes(b)
+    if len(pa) != len(pb):
+        return False
+    for (na, xa, wa), (nb, xb, wb) in zip(pa, pb):
+        if na != nb or max(abs(i - j) for i, j in zip(xa, xb)) > 0.5:
+            return False
+        if wa is None or wb is None or abs(float(wa) - float(wb)) > 0.5:
+            return False  # sizes unknown (lost on a copy): not enough to tell
+    return True
+
+
+def _params(t):
+    return ifcopenshell.util.element.get_pset(t, "LibGen_Parameters") or {}
+
+
+def _same_size(a, b):
+    """By the parameters the template names in LibGen_Installation.SideMatch (e.g. "D"),
+    else by the ports."""
+    keys = (ifcopenshell.util.element.get_pset(a, SIDE_PSET) or {}).get("SideMatch")
+    if keys:
+        pa, pb = _params(a), _params(b)
+        return all(k in pa and k in pb and pa[k] == pb[k] for k in (x.strip() for x in keys.split(",")) if k)
+    return _same_ports(a, b)
+
+
+def side_sibling(t, candidates):
+    """The type among candidates that is t with the device on the other side: same source,
+    class and ports, the side parameter the other way."""
+    sp = side_param(t)
+    if sp is None:
+        return None
+    src = _params(t).get("Source")
+    for c in candidates:
+        if c == t or c.is_a() != t.is_a():
+            continue
+        cp = side_param(c)
+        if cp is None or cp[0] != sp[0] or cp[1] == sp[1]:
+            continue
+        if _params(c).get("Source") != src:
+            continue
+        if _same_size(t, c):
+            return c
+    return None
+
+
+# --------------------------------------------------------------------------
 # reversing
 
 
