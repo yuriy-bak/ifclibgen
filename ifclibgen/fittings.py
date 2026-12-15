@@ -76,6 +76,11 @@ def parse_section(text):
     return Section.round(float(s.replace(",", ".")))
 
 
+def _collar_tag(collar):
+    """Name suffix for a non-standard collar (the standard one keeps the old names and GlobalIds)."""
+    return "" if abs(float(collar) - COLLAR) < 1e-6 else f" C{_n(collar)}"
+
+
 def _n(v):
     v = round(float(v), 1)
     return str(int(v)) if v == int(v) else str(v)
@@ -219,7 +224,8 @@ def bend(section, angle=90.0, radius=None, collar=COLLAR, plane="width", chord=N
                  insertion="центр входа, вход по +X")
     if plane == "height":
         td = _turn_up(td)
-    name = f"Duct Bend {section.label()} {_n(angle)}° R{_n(radius)}" + (" up" if plane == "height" else "")
+    name = (f"Duct Bend {section.label()} {_n(angle)}° R{_n(radius)}" + _collar_tag(collar)
+            + (" up" if plane == "height" else ""))
     return _package(name, "BEND", td)
 
 
@@ -243,12 +249,14 @@ def transition(inlet, outlet, length=None, offset_w=0.0, offset_h=0.0, chord=Non
     return _package(name, "TRANSITION", td)
 
 
-def tee(main, branch, angle=90.0, offset=0.0, collar=COLLAR, chord=None):
+def tee(main, branch, angle=90.0, offset=0.0, collar=COLLAR, chord=None, branch_collar=None, main_length=None):
     """Tee: straight main along +X, branch to +Y at `angle` degrees from the main
     direction (90 = square, 45 = wye towards the outlet). offset moves the branch
     off the main centre along the height (+Z). The main is as long as the branch
-    opening plus a collar each side."""
+    opening plus a collar each side (main_length: longer, never shorter); branch_collar:
+    the branch's straight end beyond the main's side (default = collar)."""
     angle = float(angle)
+    branch_collar = collar if branch_collar is None else float(branch_collar)
     if not 15 <= angle <= 90:
         raise ValueError("tee angle must be between 15 and 90°")
     if branch.height > main.height + 1e-6:
@@ -258,20 +266,26 @@ def tee(main, branch, angle=90.0, offset=0.0, collar=COLLAR, chord=None):
     opening = branch.width / s
     lm = opening + 2 * collar + main.width / 2 * abs(cdir) / max(s, 1e-6)
     lm = round(lm / 10) * 10
+    shortest = lm
+    if main_length:
+        lm = max(lm, float(main_length))
     xc = lm / 2  # branch axis meets the main axis here
     parts = [straight(main, (0, 0, 0), (1, 0, 0), (0, 1, 0), lm, chord)]
     bdir = np.array([cdir, s, 0.0])
     start = np.array([xc, 0.0, float(offset)])
-    blen = main.width / 2 / s + collar
+    blen = main.width / 2 / s + branch_collar
     bwidth_axis = np.array([s, -cdir, 0.0])  # +X on a square tee
     parts.append(straight(branch, start, bdir, bwidth_axis, blen, chord))
     end = start + bdir * blen
     ports = [main.port("Inlet", (0, 0, 0), (-1, 0, 0), (0, 1, 0)),
              main.port("Outlet", (lm, 0, 0), (1, 0, 0), (0, 1, 0)),
              branch.port("Branch", end, bdir, bwidth_axis)]
-    name = f"Duct Tee {main.label()}/{branch.label()} {_n(angle)}°" + (f" off {_n(offset)}" if offset else "")
+    name = (f"Duct Tee {main.label()}/{branch.label()} {_n(angle)}°" + (f" off {_n(offset)}" if offset else "")
+            + _collar_tag(collar) + (f" B{_n(branch_collar)}" if branch_collar != collar else "")
+            + (f" L{_n(lm)}" if lm > shortest else ""))
     td = TypeDef("", parts, ports=ports, insertion="центр входа магистрали, магистраль по +X, ответвление по +Y",
-                 params={"Angle": angle, "MainLength": lm, "BranchAxisX": xc, "Offset": float(offset)})
+                 params={"Angle": angle, "MainLength": lm, "BranchAxisX": xc, "Offset": float(offset),
+                         "Collar": float(collar), "BranchCollar": branch_collar})
     return _package(name, "JUNCTION", td, "Tee")
 
 
@@ -289,9 +303,9 @@ def tap(main, branch, angle=90.0, collar=COLLAR, chord=None):
     part = straight(branch, start, bdir, wa, blen, chord)
     end = start + bdir * blen
     ports = [branch.port("Branch", end, bdir, wa)]
-    name = f"Duct Tap {main.label()}/{branch.label()} {_n(angle)}°"
+    name = f"Duct Tap {main.label()}/{branch.label()} {_n(angle)}°" + _collar_tag(collar)
     td = TypeDef("", [part], ports=ports, insertion="на оси магистрали, магистраль по +X, ответвление по +Y",
-                 params={"Angle": angle, "MainWidth": main.width, "StubLength": blen})
+                 params={"Angle": angle, "MainWidth": main.width, "StubLength": blen, "Collar": float(collar)})
     return _package(name, "JUNCTION", td, "Tap")
 
 

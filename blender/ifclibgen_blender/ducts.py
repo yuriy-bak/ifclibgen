@@ -792,10 +792,11 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
     junction: bpy.props.EnumProperty(
         name="Junction", items=[("TEE", "Tee", "Split the main and insert a tee"),
                                 ("TAP", "Tap", "Keep the main whole and insert a tap")])
-    radius: bpy.props.FloatProperty(name="Bend Radius", default=0, min=0, subtype="DISTANCE",
-                                    description="Bend inner radius (0 = width of the duct)")
-    collar: bpy.props.FloatProperty(name="Collar", default=0.05, min=0, subtype="DISTANCE",
-                                    description="Straight ends of the fitting and of tee/tap branches")
+    radius: bpy.props.FloatProperty(name="Bend Inner Radius", default=0, min=0, subtype="DISTANCE",
+                                    description="Bend inner radius (0 = project fitting defaults)")
+    collar: bpy.props.FloatProperty(name="Collar", default=0, min=0, subtype="DISTANCE",
+                                    description="Straight ends of the fitting and of tee/tap branches "
+                                                "(0 = project fitting defaults)")
 
     @classmethod
     def poll(cls, context):
@@ -809,23 +810,36 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
             return {"CANCELLED"}
         kind, a, b, end_point = classify(*segs)
         before = set(tool.Ifc.get().by_type("IfcDuctFitting"))
+        from . import refit
         try:
             if kind == "bend":
                 w = max(a.section.width, a.section.height) / 1000
-                r = self.radius or w
                 bpy.ops.bim.mep_add_bend(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
-                                         radius=r, start_length=self.collar, end_length=self.collar)
-                self.report({"INFO"}, "Bend added (Bonsai Add Bend)")
+                                         radius=w, start_length=0.05, end_length=0.05)
             elif kind == "transition":
                 bpy.ops.bim.mep_add_transition(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
-                                               start_length=self.collar, end_length=self.collar)
-                self.report({"INFO"}, "Transition added (Bonsai Add Transition)")
-            if kind in ("bend", "transition"):
-                from .systems_ui import adopt
-                adopt(tool, list(set(tool.Ifc.get().by_type("IfcDuctFitting")) - before) + [a.element, b.element])
+                                               start_length=0.05, end_length=0.05)
             else:
-                obj, name, n = junction(self, tool, context, a, b, end_point, self.junction, self.collar * 1000)
-                self.report({"INFO"}, f"{name}: {n} port(s) connected")
+                junction(self, tool, context, a, b, end_point, self.junction, 50.0)
+            new = list(set(tool.Ifc.get().by_type("IfcDuctFitting")) - before)
+            if not new:
+                raise RuntimeError("no fitting was made")
+            el = new[0]
+            ov = {}
+            if kind == "bend" and self.radius:
+                ov.update(RadiusRef="Inner", Radius=round(self.radius * 1000, 1))
+            if self.collar:
+                c = round(self.collar * 1000, 1)
+                if kind == "junction" and self.junction == "TEE":
+                    ov.update(MainCollar=c, BranchCollar=c)
+                elif kind != "transition":
+                    ov["Collar"] = c
+            # the standard fitting with the project's defaults (Bonsai's bend / transition is rebuilt)
+            name = refit.refit(tool, context, el, overrides=ov)
+            refit.set_state(tool, el, overrides=ov)
+            from .systems_ui import adopt
+            adopt(tool, [el] + [x.element for x in (a, b)])
+            self.report({"INFO"}, f"{name}: {len(refit.connections(tool, el)[0])} segment(s) joined")
         except Exception as e:
             self.report({"ERROR"}, f"{type(e).__name__}: {e}")
             return {"CANCELLED"}
@@ -1148,7 +1162,9 @@ class IFCLIB_PT_ducts(bpy.types.Panel):
             draw_size(lay, p, "")
         lay.prop(p, "material")
         lay.operator("ifclib.duct_type", icon="MOD_LENGTH")
-        hint(lay, "then draw with Shift+A")
+        hint(lay, "then draw with Shift+A (or on edges of a polyline)")
+        from .resection import draw_apply
+        draw_apply(lay, context)
 
 
 def hint(lay, text):
@@ -1190,9 +1206,12 @@ class IFCLIB_PT_duct_fittings(bpy.types.Panel):
             row = box.row()
             row.label(text=f"Keeps: {get_keep(el)}")
             row.operator("ifclib.edit_silencer", text="Edit…", icon="GREASEPENCIL")
+        from .fitting_ui import draw_defaults, draw_selected
+        draw_selected(lay, context)
         box = lay.box()
         box.label(text="Free, any size", icon="ORIENTATION_CURSOR")
         box.operator("ifclib.add_fitting", icon="ADD")
+        draw_defaults(lay, context)
 
 
 classes = [IFCLIB_PG_duct, IFCLIB_OT_duct_type, IFCLIB_OT_add_fitting, IFCLIB_OT_fitting_from_selection,
