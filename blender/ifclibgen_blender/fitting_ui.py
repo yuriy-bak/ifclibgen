@@ -212,6 +212,16 @@ def _selected_fitting(context):
     return tool, (el if el is not None and el.is_a("IfcDuctFitting") else None)
 
 
+def _selected_replaceable(context):
+    """(tool, element, in-line?) for Replace: a duct fitting or an in-line product (damper, VFL…)."""
+    from . import inline_ui
+    tool, iel, _ = inline_ui.inline_of(context)
+    if iel is not None:
+        return tool, iel, True
+    tool, el = _selected_fitting(context)
+    return tool, el, False
+
+
 class IFCLIB_OT_fitting_apply(bpy.types.Operator):
     """Rebuild the selected fitting with the values on the panel: values that differ from the
 project defaults are kept on the fitting as its own (they survive later changes of the route)"""
@@ -376,9 +386,10 @@ _replace_items = []
 
 
 def _replace_types(self, context):
-    """Duct fitting types of the project and the library with matching ports."""
+    """Types of the project and the library with matching ports: duct fittings for a fitting,
+    the same IFC class for an in-line product (another size or variant)."""
     from .terminals import library_file, library_types, type_ports
-    tool, el = _selected_fitting(context)
+    tool, el, inline = _selected_replaceable(context)
     out = []
     if el is not None:
         conns, other = refit.connections(tool, el)
@@ -399,19 +410,20 @@ def _replace_types(self, context):
         import ifcopenshell.util.element
         import ifcopenshell.util.unit
         cur = ifcopenshell.util.element.get_type(el)
+        cls = cur.is_a() if inline and cur is not None else "IfcDuctFittingType"
         unit = ifcopenshell.util.unit.calculate_unit_scale(tool.Ifc.get())
         seen = set()
-        for t in tool.Ifc.get().by_type("IfcDuctFittingType"):
+        for t in tool.Ifc.get().by_type(cls):
             if t != cur and matches(t, unit):
                 out.append((f"P|{t.id()}", t.Name or f"#{t.id()}", "In the project"))
                 seen.add(t.GlobalId)
-        for path, gid, name, cls, pre, et in library_types(("IfcDuctFittingType",)):
-            if gid in seen:
+        for path, gid, name, _c, pre, et in library_types((cls,)):
+            if gid in seen or (cur is not None and gid == cur.GlobalId):
                 continue
             t = library_file(path).by_guid(gid)
             if matches(t, 0.001):
                 out.append((f"L|{os.path.basename(path)}|{gid}", name, f"Library: {os.path.basename(path)}"))
-    _replace_items[:] = out or [("NONE", "No fitting type with these ports", "")]
+    _replace_items[:] = out or [("NONE", "No type with these ports", "")]
     return _replace_items
 
 
@@ -429,7 +441,7 @@ It is marked as chosen by hand: section changes and Apply Defaults leave it alon
 
     @classmethod
     def poll(cls, context):
-        return _selected_fitting(context)[1] is not None
+        return _selected_replaceable(context)[1] is not None
 
     def invoke(self, context, event):
         context.window_manager.invoke_search_popup(self)
@@ -442,9 +454,9 @@ It is marked as chosen by hand: section changes and Apply Defaults leave it alon
     def execute(self, context):
         from .terminals import ensure_library_type
         from .props import library_dir
-        tool, el = _selected_fitting(context)
+        tool, el, inline = _selected_replaceable(context)
         if el is None or self.choice in ("", "NONE"):
-            self.report({"ERROR"}, "Select a duct fitting and a type with matching ports")
+            self.report({"ERROR"}, "Select a duct fitting or an in-line product and a type with matching ports")
             return {"CANCELLED"}
         parts = self.choice.split("|")
         try:
@@ -452,7 +464,7 @@ It is marked as chosen by hand: section changes and Apply Defaults leave it alon
                 t = tool.Ifc.get().by_id(int(parts[1]))
             else:
                 t = ensure_library_type(tool, os.path.join(library_dir(), parts[1]), parts[2])
-            n = refit.replace(tool, context, el, t, self.variant)
+            n = refit.replace(tool, context, el, t, self.variant, like_current=inline)
         except refit.RefitError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}

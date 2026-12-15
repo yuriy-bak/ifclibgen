@@ -832,6 +832,8 @@ class IFCLIB_PT_terminals(bpy.types.Panel):
         box.label(text="One duct + 3D cursor", icon="PIVOT_CURSOR")
         box.operator("ifclib.insert_damper", icon="MOD_PHYSICS")
         hint(box, "types from the library that fit the duct")
+        from . import inline_ui
+        inline_ui.draw(lay, context)
         box = lay.box()
         box.label(text="Duct end or 3D cursor", icon="ORIENTATION_CURSOR")
         box.operator("ifclib.insert_terminal", icon="LIGHTPROBE_PLANE" if hasattr(bpy.types, "LightProbePlane")

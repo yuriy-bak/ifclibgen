@@ -543,12 +543,45 @@ def placements(tool, element, t):
     return out
 
 
-def replace(tool, context, element, t, variant=0):
-    """Put type t in place of the fitting (variant: which of the fitting ways); mark it manual."""
+def _order_like(tool, element, t, ways):
+    """Ways sorted so the first is most like the element as it stands: the same port names on the
+    same segments (flow keeps its direction), then the smallest turn from where it is now."""
+    import ifcopenshell.util.element
+    import ifcopenshell.util.unit
+    from .terminals import type_ports
+    unit = ifcopenshell.util.unit.calculate_unit_scale(tool.Ifc.get())
+    cur_t = ifcopenshell.util.element.get_type(element)
+    cur = tool.Ifc.get_object(element).matrix_world.copy()
+    now = {}
+    if cur_t is not None:
+        tps = [(n, Matrix([list(r) for r in m])) for n, m, _ in type_ports(cur_t, unit)]
+        for p in tool.System.get_ports(element):
+            w = port_world(tool, p)
+            now[p] = min(tps, key=lambda nm: ((cur @ nm[1]).translation - w).length)[0]
+    new = [(n, Matrix([list(r) for r in m])) for n, m, _ in type_ports(t, unit)]
+
+    def name_of(m):
+        return min(new, key=lambda nm: (nm[1].translation - m.translation).length)[0]
+
+    def score(way):
+        err, world, poses = way
+        miss = sum(1 for p, (m, _) in poses.items() if p in now and name_of(m) != now[p])
+        turn = math.degrees((world.to_3x3() @ cur.to_3x3().inverted()).to_quaternion().angle)
+        return (miss, round(turn, 1), err)
+
+    return sorted(ways, key=score)
+
+
+def replace(tool, context, element, t, variant=0, like_current=False):
+    """Put type t in place of the element (variant: which of the fitting ways). A fitting is marked
+    manual; an in-line product (like_current) keeps its flow direction and turn as far as it can."""
     ways = placements(tool, element, t)
     if not ways:
         raise RefitError(f"{t.Name} does not fit the route here (sizes, angles or room)")
+    if like_current:
+        ways = _order_like(tool, element, t, ways)
     err, world, poses = ways[variant % len(ways)]
     apply_type(tool, context, element, t, world, poses)
-    set_state(tool, element, overrides={}, manual=True)
+    if not like_current:
+        set_state(tool, element, overrides={}, manual=True)
     return len(ways)

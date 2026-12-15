@@ -233,6 +233,179 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
     return counts, rows
 
 
+# --------------------------------------------------------------------------
+# pipes: Bonsai's own bends and transitions are made again
+
+
+def _bbim(element):
+    import json
+    import ifcopenshell.util.element
+    t = ifcopenshell.util.element.get_type(element)
+    ps = ifcopenshell.util.element.get_pset(t, "BBIM_Fitting") if t is not None else None
+    if not ps:
+        return None, {}
+    try:
+        return t.PredefinedType, json.loads(ps.get("Data") or "{}")
+    except ValueError:
+        return t.PredefinedType, {}
+
+
+def _pipe_links(tool, element):
+    """[(port of element, its connected port, the other element)]."""
+    import ifcopenshell.util.system
+    out = []
+    for p in tool.System.get_ports(element):
+        c = tool.System.get_connected_port(p)
+        if c is not None:
+            out.append((p, c, ifcopenshell.util.system.get_port_element(c)))
+    return out
+
+
+def _disconnect(tool, a, b):
+    for p, c, e in _pipe_links(tool, a):
+        if e == b:
+            tool.Ifc.run("system.disconnect_port", port=p)
+
+
+def _delete(tool, element):
+    for p, c, e in _pipe_links(tool, element):
+        tool.Ifc.run("system.disconnect_port", port=p)
+    obj = tool.Ifc.get_object(element)
+    if obj is not None:
+        tool.Geometry.delete_ifc_object(obj)
+
+
+def _new_fitting(tool, before):
+    now = set(tool.Ifc.get().by_type("IfcPipeFitting"))
+    new = list(now - before)
+    return new[0] if new else None
+
+
+def _add_transition(tool, a, b, data=None):
+    before = set(tool.Ifc.get().by_type("IfcPipeFitting"))
+    si = _si(tool)
+    sl = float((data or {}).get("start_length", 0.05 / si)) * si
+    el = float((data or {}).get("end_length", 0.05 / si)) * si
+    r = bpy.ops.bim.mep_add_transition(start_segment_id=a.id(), end_segment_id=b.id(), start_length=sl, end_length=el)
+    f = _new_fitting(tool, before)
+    if "FINISHED" not in r or f is None:
+        raise refit.RefitError("Bonsai could not add a transition here")
+    return f
+
+
+def _si(tool):
+    import ifcopenshell.util.unit
+    return ifcopenshell.util.unit.calculate_unit_scale(tool.Ifc.get())
+
+
+def _stub(tool, context, seg_el, near_port, old_type, length=0.1):
+    """Split a short piece of the old size off the changed pipe at near_port's end; returns
+    (stub element, rest element) joined by their ports."""
+    from bonsai.bim.module.model.mep import split_mep_segment
+    obj = tool.Ifc.get_object(seg_el)
+    a, b = tool.Model.get_flow_segment_axis(obj)
+    near = port_world(tool, near_port)
+    total = (b - a).length
+    at_start = (a - near).length < (b - near).length
+    cut = length if at_start else total - length
+    new_obj = split_mep_segment(obj, cut)
+    if new_obj is None:
+        raise refit.RefitError("the pipe is too short for a transition")
+    first, second = seg_el, tool.Ifc.get_entity(new_obj)
+    stub, rest = (first, second) if at_start else (second, first)
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.ops.bim.assign_type(relating_type=old_type.id(), related_object=tool.Ifc.get_object(stub).name)
+    _disconnect(tool, stub, rest)
+    # a gap for Bonsai's transition to fill
+    _gap(tool, context, stub, rest, 0.1)
+    return stub, rest
+
+
+def _gap(tool, context, fixed, moving, gap):
+    """Pull the end of `moving` that touches `fixed` back by gap (m)."""
+    from .ducts import trim_to
+    fa, fb = tool.Model.get_flow_segment_axis(tool.Ifc.get_object(fixed))
+    obj = tool.Ifc.get_object(moving)
+    a, b = tool.Model.get_flow_segment_axis(obj)
+    near, far = min(((a, b), (b, a)), key=lambda ab: min((ab[0] - fa).length, (ab[0] - fb).length))
+    if (far - near).length <= gap + 0.01:
+        raise refit.RefitError("the pipe is too short for a transition")
+
+    class _S:  # what trim_to needs
+        pass
+    s = _S()
+    s.obj, s.start, s.end = obj, a, b
+    trim_to(tool, s, near, near + (far - near).normalized() * gap)
+    context.view_layer.update()
+
+
+def apply_pipe_section(tool, context, objs, t):
+    """Pipes: segments to type t; Bonsai bends and transitions between changed pipes are made
+    again in the new size; where the new size meets the old one a Bonsai transition goes in."""
+    import ifcopenshell.util.element
+    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0}
+    rows = []
+    old = {}
+    for o in objs:
+        el = tool.Ifc.get_entity(o)
+        if el is None or not el.is_a("IfcPipeSegment"):
+            continue
+        ot = ifcopenshell.util.element.get_type(el)
+        if ot == t:
+            continue
+        old[el] = ot
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.ops.bim.assign_type(relating_type=t.id(), related_object=o.name)
+        counts["segments"] += 1
+    context.view_layer.update()
+    changed = set(old)
+    si = _si(tool)
+    done = set()
+    for seg_el in list(changed):
+        for sp, c, ne in _pipe_links(tool, seg_el):
+            if ne in changed or ne in done:
+                continue
+            try:
+                if ne.is_a("IfcPipeSegment"):  # old pipe straight on a changed one
+                    _disconnect(tool, seg_el, ne)
+                    _gap(tool, context, ne, seg_el, 0.1)
+                    done.add(_add_transition(tool, ne, seg_el))
+                    counts["transitions"] += 1
+                    continue
+                done.add(ne)
+                kind, data = _bbim(ne)
+                links = _pipe_links(tool, ne)
+                segs = [e for _, _, e in links if e.is_a("IfcPipeSegment")]
+                if kind == "BEND" and len(segs) == 2 and all(e in changed for e in segs):
+                    before = set(tool.Ifc.get().by_type("IfcPipeFitting"))
+                    r = bpy.ops.bim.mep_add_bend(
+                        start_segment_id=segs[0].id(), end_segment_id=segs[1].id(), editing_bend_id=ne.id(),
+                        radius=float(data.get("radius", 0.2 / si)) * si,
+                        start_length=float(data.get("start_length", 0.1 / si)) * si,
+                        end_length=float(data.get("end_length", 0.1 / si)) * si)
+                    nb = _new_fitting(tool, before)
+                    if "FINISHED" not in r or nb is None:
+                        raise refit.RefitError("Bonsai could not make the bend again")
+                    done.add(nb)
+                    counts["rebuilt"] += 1
+                elif kind == "TRANSITION" and len(segs) == 2:
+                    _delete(tool, ne)
+                    done.add(_add_transition(tool, segs[0], segs[1], data))
+                    counts["rebuilt"] += 1
+                else:
+                    # the fitting stays in the old size: a short pipe of the old size, then a transition
+                    for p, q, e in links:
+                        if e in changed:
+                            stub, rest = _stub(tool, context, e, q, old[e])
+                            done.add(_add_transition(tool, stub, rest))
+                            counts["transitions"] += 1
+                    if kind != "BEND":
+                        rows.append((ne, "kept in the old size"))
+            except refit.RefitError as e:
+                rows.append((ne, str(e)))
+    return counts, rows
+
+
 class IFCLIB_OT_apply_section(bpy.types.Operator):
     """Give the selected segments the section on the panel: standard fittings around them are rebuilt,
 a transition goes in where the new section meets an old one, silencers and products of the run follow
@@ -274,6 +447,15 @@ a transition goes in where the new section meets an old one, silencers and produ
                                     p.material or PIPE_MATERIAL)
         else:
             t, _ = ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
+        if p.kind == "PIPE":
+            counts, rows = apply_pipe_section(tool, context, objs, t)
+            set_report(context, rows)
+            msg = (f"{counts['segments']} pipe(s) → {t.Name}, {counts['rebuilt']} fitting(s) made again, "
+                   f"{counts['transitions']} transition(s)")
+            if rows:
+                msg += f"; {len(rows)} to check (list in the panel)"
+            self.report({"WARNING" if rows else "INFO"}, msg)
+            return {"FINISHED"}
         n = 0
         for o in objs:
             el = tool.Ifc.get_entity(o)
@@ -282,7 +464,7 @@ a transition goes in where the new section meets an old one, silencers and produ
                 bpy.ops.bim.assign_type(relating_type=t.id(), related_object=o.name)
                 n += 1
         set_report(context, [])
-        self.report({"INFO"}, f"{n} segment(s) → {t.Name}; their fittings are not rebuilt (pipes, trays)")
+        self.report({"INFO"}, f"{n} tray segment(s) → {t.Name}")
         return {"FINISHED"}
 
 
