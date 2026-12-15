@@ -1,0 +1,345 @@
+"""Apply to Selected: give selected duct segments another section (size or shape) and bring
+what joins them along: standard fittings are rebuilt, a transition goes in where the new
+section meets an old one, silencers and library products of the run are swapped for the
+same kind in the new size when there is one; the rest is listed in a report."""
+
+import bpy
+from mathutils import Vector
+
+from . import refit
+from .ducts import (MATERIAL, TOL, Seg, _bonsai, connect_nearest, ensure_fitting_type, ensure_segment_type,
+                    frame_matrix, place_fitting, port_world, segment_ports, segments, silencer_info, trim_to)
+
+ALIGN_ITEMS = [("CENTRE", "Centre", "Keep the duct axis"),
+               ("TOP", "Top", "Keep the top of horizontal ducts (e.g. under the ceiling)"),
+               ("BOTTOM", "Bottom", "Keep the bottom of horizontal ducts")]
+
+
+class IFCLIB_PG_report_item(bpy.types.PropertyGroup):
+    guid: bpy.props.StringProperty()
+    text: bpy.props.StringProperty()
+
+
+def set_report(context, rows):
+    """rows: [(element, text)] shown under Apply to Selected, each with a select button."""
+    rep = context.scene.ifclib_report
+    rep.clear()
+    for el, text in rows:
+        it = rep.add()
+        it.guid = getattr(el, "GlobalId", "") or ""
+        it.text = f"{el.Name or el.is_a()}: {text}" if el is not None else text
+
+
+def _vertical_size(sec, x, y):
+    z = Vector((0, 0, 1))
+    if sec.shape == "round":
+        return sec.d
+    return abs(z.dot(x)) * sec.w + abs(z.dot(y)) * sec.h
+
+
+class _Old:
+    def __init__(self, seg):
+        self.section = seg.section
+        self.x, self.y = seg.x.copy(), seg.y.copy()
+
+
+def _shift(tool, context, obj, dz):
+    if abs(dz) < 1e-7:
+        return
+    m = obj.matrix_world.copy()
+    m.translation.z += dz
+    obj.matrix_world = m
+    context.view_layer.update()
+    bpy.ops.bim.edit_object_placement(obj=obj.name)
+
+
+def _width_axis(old, d):
+    y = old.x - old.x.dot(d) * d
+    return y.normalized() if y.length > 1e-6 else d.orthogonal().normalized()
+
+
+def _old_oriented(old, y):
+    """The old section with its width along y (y across the axis)."""
+    from .ifclibgen.fittings import Section
+    s = old.section
+    if s.shape == "round":
+        return s
+    along = abs(y.dot(old.x)) * s.w + abs(y.dot(old.y)) * s.h
+    across = abs(y.dot(old.x)) * s.h + abs(y.dot(old.y)) * s.w
+    return Section.rect(round(along, 2), round(across, 2))
+
+
+def insert_transition(tool, context, fixed_port, seg_el, old):
+    """A transition from fixed_port (old section, stays) into the changed segment seg_el, which
+    is trimmed back; eccentric if the segment's axis moved. Returns the transition element."""
+    from .ifclibgen import fitting_params as fp
+    seg = Seg(tool, tool.Ifc.get_object(seg_el))
+    inlet = port_world(tool, fixed_port)
+    near, far = (seg.start, seg.end) if (seg.start - inlet).length < (seg.end - inlet).length else (seg.end, seg.start)
+    d = (far - near).normalized()
+    y = _width_axis(old, d)
+    z = d.cross(y)
+    sa, sb = _old_oriented(old, y), seg.oriented(y)
+    off = far - (inlet + d * (far - inlet).dot(d))
+    ow, oh = round(off.dot(y) * 1000, 1), round(off.dot(z) * 1000, 1)
+    pkg = fp.transition(sa, sb, ow, oh, refit.get_defaults(tool.Ifc.get()))
+    length = pkg.types[0].params["Length"] / 1000
+    outlet = inlet + d * length + off
+    if (far - outlet).dot(d) < refit.MIN_LEFT:
+        raise refit.RefitError(f"no room for a transition {sa.label()}-{sb.label()} ({length * 1000:.0f} mm)")
+    # unhook the segment from the fixed port, trim it, place and join the transition
+    for p in segment_ports(tool, seg_el):
+        if tool.System.get_connected_port(p) == fixed_port:
+            tool.Ifc.run("system.disconnect_port", port=p)
+    if tool.System.get_connected_port(fixed_port) is not None:
+        tool.Ifc.run("system.disconnect_port", port=fixed_port)
+    trim_to(tool, seg, near, outlet)
+    ftype, _ = ensure_fitting_type(tool, pkg)
+    obj, el = place_fitting(tool, context, ftype, frame_matrix(inlet, d, y))
+    context.view_layer.update()
+    connect_nearest(tool, segment_ports(tool, el), [fixed_port] + segment_ports(tool, seg_el))
+    from .systems_ui import adopt
+    adopt(tool, [el, seg_el])
+    return el
+
+
+def _family_type(tool, t, old_sec, new_sec):
+    """The same product in the new size: the type name with the size swapped, from the
+    project or the library folder."""
+    import os
+    from .terminals import ensure_library_type, library_types
+    name = t.Name or ""
+    olds = [old_sec.label()] + ([old_sec.swapped().label()] if old_sec.shape == "rect" else [])
+    news = [new_sec.label()] + ([new_sec.swapped().label()] if new_sec.shape == "rect" else [])
+    tok = next((o for o in olds if o in name), None)
+    if tok is None:
+        return None
+    wanted = [name.replace(tok, n) for n in news]
+    for cand in tool.Ifc.get().by_type(t.is_a()):
+        if cand.Name in wanted:
+            return cand
+    for path, gid, nm, cls, pre, et in library_types((t.is_a(),)):
+        if nm in wanted:
+            return ensure_library_type(tool, path, gid)
+    return None
+
+
+def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIAL):
+    """Returns (counts dict, report rows)."""
+    import ifcopenshell.util.system
+    from .ifclibgen import fittings
+    segs = [s for s in segments(tool, objs) if not refit._is_flex(s.element)]
+    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0}
+    rows = []
+    if not segs:
+        return counts, rows
+    t, _ = ensure_segment_type(tool, new_sec, material)
+    old, shift = {}, {}
+    for s in segs:
+        same = s.section.shape == new_sec.shape and abs(s.section.width - new_sec.width) < 0.05 \
+            and abs(s.section.height - new_sec.height) < 0.05
+        if same:
+            continue
+        old[s.element] = _Old(s)
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.ops.bim.assign_type(relating_type=t.id(), related_object=s.obj.name)
+        dz = 0.0
+        if align != "CENTRE" and abs(s.dir.z) < 0.01:
+            new_v = _vertical_size(new_sec, s.x, s.y)
+            dz = (_vertical_size(s.section, s.x, s.y) - new_v) / 2000 * (1 if align == "TOP" else -1)
+        shift[s.element] = dz
+        _shift(tool, context, tool.Ifc.get_object(s.element), dz)
+        counts["segments"] += 1
+    context.view_layer.update()
+    changed = set(old)
+    done = set()
+
+    def transitions_for(element, ports_to_changed):
+        for p, seg_el in ports_to_changed:
+            try:
+                insert_transition(tool, context, p, seg_el, old[seg_el])
+                counts["transitions"] += 1
+            except refit.RefitError as e:
+                rows.append((element, str(e)))
+
+    for seg_el in list(changed):
+        for sp in segment_ports(tool, seg_el):
+            c = tool.System.get_connected_port(sp)
+            if c is None:
+                continue
+            ne = ifcopenshell.util.system.get_port_element(c)
+            if ne in changed or ne in done:
+                continue
+            if ne.is_a("IfcDuctSegment"):
+                transitions_for(ne, [(c, seg_el)])  # an old segment joined straight to a changed one
+                continue
+            done.add(ne)
+            # the neighbour's ports that lead to changed segments
+            links = []
+            for p in tool.System.get_ports(ne):
+                q = tool.System.get_connected_port(p)
+                e = ifcopenshell.util.system.get_port_element(q) if q is not None else None
+                if e in changed:
+                    links.append((p, e))
+            all_ports = list(tool.System.get_ports(ne))
+            all_changed = len(links) == len(all_ports)
+            kind = refit.standard_kind(ne)
+            if kind and not refit.is_manual(ne):
+                try:
+                    refit.refit(tool, context, ne)
+                    counts["rebuilt"] += 1
+                except refit.SectionMismatch:
+                    transitions_for(ne, links)
+                except refit.RefitError as e:
+                    if all_changed:  # at a boundary the fitting keeps the old size anyway
+                        rows.append((ne, f"kept: {e}"))
+                    transitions_for(ne, links)
+                continue
+            dzs = {shift.get(e, 0.0) for _, e in links}
+            sec, params = silencer_info(ne)
+            if sec is not None and all_changed and len(dzs) == 1:
+                try:
+                    obj = tool.Ifc.get_object(ne)
+                    _shift(tool, context, obj, dzs.pop())
+                    from .ducts import resize_inline
+                    pkg = fittings.silencer(Seg(tool, tool.Ifc.get_object(links[0][1])).section,
+                                            float(params.get("Length", 900)))
+                    resize_inline(tool, context, obj, pkg, "Centre")
+                    counts["swapped"] += 1
+                    continue
+                except Exception as e:
+                    rows.append((ne, f"silencer kept: {e}"))
+            elif all_changed and len(all_ports) == 2 and len(dzs) == 1 and not refit.is_manual(ne):
+                import ifcopenshell.util.element
+                tt = ifcopenshell.util.element.get_type(ne)
+                first = old[links[0][1]].section
+                nt = _family_type(tool, tt, first, new_sec) if tt is not None else None
+                if nt is not None:
+                    try:
+                        _shift(tool, context, tool.Ifc.get_object(ne), dzs.pop())
+                        ways = refit.placements(tool, ne, nt)
+                        if ways:
+                            _, world, poses = ways[0]
+                            refit.apply_type(tool, context, ne, nt, world, poses)
+                            counts["swapped"] += 1
+                            rows.append((ne, f"now {nt.Name}: check its direction"))
+                            continue
+                    except refit.RefitError:
+                        pass
+                rows.append((ne, "kept in the old size" + ("" if nt else ": no type of the new size")))
+            else:
+                rows.append((ne, "kept in the old size"))
+            transitions_for(ne, links)
+    return counts, rows
+
+
+class IFCLIB_OT_apply_section(bpy.types.Operator):
+    """Give the selected segments the section on the panel: standard fittings around them are rebuilt,
+a transition goes in where the new section meets an old one, silencers and products of the run follow
+(same kind in the new size); the rest is listed below"""
+    bl_idname = "ifclib.apply_section"
+    bl_label = "Apply to Selected"
+    bl_options = {"REGISTER", "UNDO"}
+
+    align: bpy.props.EnumProperty(name="Align", items=ALIGN_ITEMS, default="CENTRE")
+
+    @classmethod
+    def poll(cls, context):
+        tool = _bonsai()
+        return tool is not None and any(_is_segment(tool, o) for o in context.selected_objects)
+
+    def execute(self, context):
+        from .ducts import PIPE_DN, PIPE_MATERIAL, TRAY_MATERIAL, _section, ensure_pipe_type, ensure_tray_type
+        tool = _bonsai()
+        p = context.scene.ifclib_duct
+        objs = list(context.selected_objects)
+        if p.kind == "DUCT":
+            counts, rows = apply_section(tool, context, objs, _section(p), self.align, p.material or MATERIAL)
+            set_report(context, rows)
+            msg = (f"{counts['segments']} segment(s), {counts['rebuilt']} fitting(s) rebuilt, "
+                   f"{counts['transitions']} transition(s), {counts['swapped']} product(s) swapped")
+            if rows:
+                msg += f"; {len(rows)} to check (list in the panel)"
+            self.report({"WARNING" if rows else "INFO"}, msg)
+            from . import fitting_ui
+            fitting_ui.reload(context)
+            return {"FINISHED"}
+        # pipes and trays: the segments only
+        cls = "IfcPipeSegment" if p.kind == "PIPE" else "IfcCableCarrierSegment"
+        if p.kind == "PIPE":
+            d, wall = (p.pipe_d, p.pipe_wall) if p.dn == "CUSTOM" else PIPE_DN[int(p.dn)]
+            if p.dn != "CUSTOM" and p.pipe_wall_set:
+                wall = p.pipe_wall
+            t, _ = ensure_pipe_type(tool, d, wall, None if p.dn == "CUSTOM" else f"DN{p.dn}",
+                                    p.material or PIPE_MATERIAL)
+        else:
+            t, _ = ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
+        n = 0
+        for o in objs:
+            el = tool.Ifc.get_entity(o)
+            if el is not None and el.is_a(cls):
+                bpy.ops.object.select_all(action="DESELECT")
+                bpy.ops.bim.assign_type(relating_type=t.id(), related_object=o.name)
+                n += 1
+        set_report(context, [])
+        self.report({"INFO"}, f"{n} segment(s) → {t.Name}; their fittings are not rebuilt (pipes, trays)")
+        return {"FINISHED"}
+
+
+def _is_segment(tool, o):
+    el = tool.Ifc.get_entity(o)
+    return el is not None and el.is_a("IfcFlowSegment")
+
+
+class IFCLIB_OT_select_guid(bpy.types.Operator):
+    """Select this element and frame it"""
+    bl_idname = "ifclib.select_guid"
+    bl_label = "Select"
+    guid: bpy.props.StringProperty()
+
+    def execute(self, context):
+        tool = _bonsai()
+        try:
+            obj = tool.Ifc.get_object(tool.Ifc.get().by_guid(self.guid))
+        except RuntimeError:
+            obj = None
+        if obj is None:
+            self.report({"WARNING"}, "Not in the model any more")
+            return {"CANCELLED"}
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        try:
+            bpy.ops.view3d.view_selected()
+        except RuntimeError:
+            pass
+        return {"FINISHED"}
+
+
+def draw_apply(lay, context):
+    tool = _bonsai()
+    n = sum(1 for o in context.selected_objects if _is_segment(tool, o))
+    row = lay.row()
+    row.enabled = n > 0
+    row.operator("ifclib.apply_section", text=f"Apply to Selected ({n})" if n else "Apply to Selected",
+                 icon="MOD_REMESH")
+    rep = context.scene.ifclib_report
+    if len(rep):
+        box = lay.box()
+        box.label(text="Check:", icon="ERROR")
+        for it in rep:
+            r = box.row(align=True)
+            r.label(text=it.text)
+            if it.guid:
+                r.operator("ifclib.select_guid", text="", icon="RESTRICT_SELECT_OFF").guid = it.guid
+
+
+classes = [IFCLIB_PG_report_item, IFCLIB_OT_apply_section, IFCLIB_OT_select_guid]
+
+
+def register():
+    bpy.types.Scene.ifclib_report = bpy.props.CollectionProperty(type=IFCLIB_PG_report_item)
+
+
+def unregister():
+    del bpy.types.Scene.ifclib_report
