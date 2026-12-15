@@ -505,8 +505,9 @@ the list shows types whose ports fit this duct size"""
                                    items=[("CENTER", "Centre", ""), ("END", "Edge", "")])
     flip: bpy.props.BoolProperty(name="Other Side")
     turn: bpy.props.BoolProperty(name="Turn 180°", description="Turn the damper around the duct axis")
-    reverse: bpy.props.BoolProperty(name="Reverse", description="Inlet and outlet the other way round along "
-                                                               "the duct (flow direction)")
+    reverse: bpy.props.BoolProperty(name="Reverse", description="Inlet and outlet the other way round: against "
+                                                               "the duct's flow (or its drawing direction if "
+                                                               "the flow is not set)")
     offset: bpy.props.FloatProperty(name="Offset", subtype="DISTANCE", default=0.0,
                                     description="Move along the duct from the cursor (Edge: away from it)")
 
@@ -553,6 +554,26 @@ the list shows types whose ports fit this duct size"""
         return {"FINISHED"}
 
 
+def _inlet_first(na, nb):
+    """True if the type's first port is its inlet, False if the second is, None if unnamed."""
+    a, b = na.lower(), nb.lower()
+    if a.startswith("inlet") or b.startswith("outlet"):
+        return True
+    if b.startswith("inlet") or a.startswith("outlet"):
+        return False
+    return None
+
+
+def flow_along(tool, seg):
+    """True/False: the segment's flow runs with/against its drawing direction; None: not set."""
+    from .ifclibgen import flow
+    ax = flow.flow_axis(seg.element)
+    if ax is None:
+        return None
+    inlet = Vector(np.asarray(ax[0]) * _scale(tool.Ifc.get()))
+    return (inlet - seg.start).length <= (inlet - seg.end).length
+
+
 def insert_library_inline(tool, context, seg, t, at_point, anchor="CENTER", flip=False, turn=False,
                           reverse=False, offset=0.0):
     """A two-port type into seg at at_point (its ports along the duct axis); reverse = the other way
@@ -561,7 +582,11 @@ def insert_library_inline(tool, context, seg, t, at_point, anchor="CENTER", flip
     ports = type_ports(t, unit)
     if len(ports) != 2:
         raise ValueError(f"{t.Name} needs exactly two ports")
-    (_, ma, _), (_, mb, _) = ports
+    (na, ma, _), (nb, mb, _) = ports
+    if _inlet_first(na, nb) is not None and flow_along(tool, seg) is False:
+        reverse = not reverse  # the duct's flow runs against its drawing direction: follow the flow
+    if _inlet_first(na, nb) is False:
+        reverse = not reverse
     if reverse:
         ma, mb = mb, ma
     a, b = Vector(ma[:3, 3]), Vector(mb[:3, 3])

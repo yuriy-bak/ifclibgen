@@ -67,6 +67,11 @@ def adopt(tool, elements):
             colour(tool, [e], own[0])
             if s is not None:
                 joined.add(s.Name or "")
+    try:
+        from .flow_ui import adopt as adopt_flow
+        adopt_flow(tool, elements)
+    except Exception as e:  # the flow must never stop an edit of the model
+        print("ifclibgen: flow not updated:", e)
     return sorted(joined)
 
 

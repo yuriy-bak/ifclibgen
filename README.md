@@ -37,7 +37,7 @@ python -m ifclibgen.preview out/lib/example-dampers.ifc out/p.png "Example dampe
 
 ## Структура
 
-- `ifclibgen/` — ядро: `package.py` (формат пакета), `expr.py` (формулы), `geometry.py` (примитивы → сетки), `core.py` (шаблоны → пакеты → IFC), `update.py` (обновление типов в проекте: сравнение по хэшу, замена, перенос портов экземпляров, отчёт), `check.py`, `preview.py`.
+- `ifclibgen/` — ядро: `package.py` (формат пакета), `expr.py` (формулы), `geometry.py` (примитивы → сетки), `core.py` (шаблоны → пакеты → IFC), `update.py` (обновление типов в проекте: сравнение по хэшу, замена, перенос портов экземпляров, отчёт), `systems.py` (системы и цвета), `flow.py` (направление потока по портам, разворот, проверка, стрелки на чертежах), `check.py`, `preview.py`.
 - `blender/` — аддон Blender, `tests/` — тесты ядра (`python -m pytest tests`).
 - `templates/<производитель>/<семейство>.yaml` — как строится изделие.
 - `data/<производитель>/*.yaml|csv` — какие типоразмеры генерировать.
