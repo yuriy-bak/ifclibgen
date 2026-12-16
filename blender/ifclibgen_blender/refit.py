@@ -184,6 +184,10 @@ def _same(a, b):
     return a.shape == b.shape and abs(a.width - b.width) < 0.5 and abs(a.height - b.height) < 0.5
 
 
+def _area(sec):
+    return sec.width * sec.height if sec.shape == "rect" else math.pi * sec.width ** 2 / 4
+
+
 def _check_room(conn, point):
     left = (conn.far - point).dot(conn.out)
     if left < MIN_LEFT:
@@ -242,11 +246,17 @@ def solve(tool, element, kind, conns, defaults, overrides):
         y = (ref.x - ref.x.dot(d) * d).normalized()
         z = d.cross(y)
         sa, sb = a.seg.oriented(y), b.seg.oriented(y)
-        inlet = a.near
-        off = b.far - (inlet + d * (b.far - inlet).dot(d))
+        off = b.far - (a.near + d * (b.far - a.near).dot(d))
         ow, oh = round(off.dot(y) * 1000, 1), round(off.dot(z) * 1000, 1)
         pkg = fp.transition(sa, sb, ow, oh, defaults, overrides)
+        length = pkg.types[0].params["Length"] / 1000
+        # the larger duct keeps its end, the smaller one is trimmed or stretched to the fitting
+        if _area(b.seg.section) > _area(a.seg.section) + 1e-6:
+            inlet = b.near - off - d * length
+        else:
+            inlet = a.near
         sol = Solution(pkg, frame_matrix(inlet, d, y), {"Inlet": a, "Outlet": b})
+        _check_room(a, sol.port_world("Inlet"))
         _check_room(b, sol.port_world("Outlet"))
         return sol
     if kind == "TEE":
