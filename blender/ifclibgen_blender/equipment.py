@@ -314,16 +314,70 @@ def base_candidates(t, unit):
             for xn, x in (("-X", lo[0]), ("+X", hi[0])):
                 for yn, y in (("-Y", lo[1]), ("+Y", hi[1])):
                     out.append((f"Corner {xn}{yn} {zname}", Vector((x, y, z))))
-            for xn, x in (("-X", lo[0]), ("+X", hi[0])):
-                out.append((f"Side {xn} {zname}", Vector((x, mid[1], z))))
-            for yn, y in (("-Y", lo[1]), ("+Y", hi[1])):
-                out.append((f"Side {yn} {zname}", Vector((mid[0], y, z))))
     try:
         for name, m, _sec in type_ports(t, unit):
             out.append((f"Port {name}", Vector(m[:3, 3])))
     except Exception:
         pass
     return out
+
+
+def free_points(t):
+    """(points Nx3, labels) of the preview geometry: every vertex and every edge middle,
+    type coordinates in metres; cached per type."""
+    key = ("free", id(t.file), t.id())
+    if key in _geom_cache:
+        return _geom_cache[key]
+    verts, tris, edges = type_geometry(t)
+    pts, labels = [verts], ["Vertex"] * len(verts)
+    if len(edges):
+        mids = (verts[edges[:, 0]] + verts[edges[:, 1]]) / 2
+        pts.append(mids)
+        labels += ["Edge middle"] * len(mids)
+    pts = np.vstack(pts) if len(verts) else np.zeros((0, 3))
+    # duplicates from coincident vertices of different items
+    if len(pts):
+        _, idx = np.unique(np.round(pts, 5), axis=0, return_index=True)
+        idx.sort()
+        pts, labels = pts[idx], [labels[i] for i in idx]
+    _geom_cache[key] = (pts, labels)
+    return _geom_cache[key]
+
+
+def project(points, matrix, region, rv3d):
+    """Screen positions (Nx2) of local points under a world matrix, NaN behind the view."""
+    if not len(points):
+        return np.zeros((0, 2))
+    m = np.array(rv3d.perspective_matrix, float) @ np.array(matrix, float)
+    h = np.hstack([points, np.ones((len(points), 1))]) @ m.T
+    w = h[:, 3:4]
+    out = np.full((len(points), 2), np.nan)
+    ok = w[:, 0] > 1e-9
+    ndc = h[ok, :2] / w[ok]
+    out[ok] = (ndc + 1) / 2 * [region.width, region.height]
+    return out
+
+
+def nearest_point(mouse, named_scr, free_scr, snap_px, reach_px):
+    """Index into named (prefer within snap_px), else into free points within snap_px,
+    else nearest named within reach_px. Returns ("named"|"free", index) or None."""
+    mouse = np.asarray(mouse, float)
+    best = None
+    if len(named_scr):
+        d = np.linalg.norm(named_scr - mouse, axis=1)
+        d = np.where(np.isnan(d), np.inf, d)
+        i = int(np.argmin(d))
+        if d[i] <= snap_px:
+            return ("named", i)
+        if d[i] <= reach_px:
+            best = ("named", i, d[i])
+    if len(free_scr):
+        d = np.linalg.norm(free_scr - mouse, axis=1)
+        d = np.where(np.isnan(d), np.inf, d)
+        j = int(np.argmin(d))
+        if d[j] <= snap_px:
+            return ("free", j)
+    return best[:2] if best else None
 
 
 _UNIT_FACTOR = {"MILLIMETERS": 0.001, "CENTIMETERS": 0.01, "METERS": 1.0, "KILOMETERS": 1000.0,
@@ -510,16 +564,18 @@ class _Preview:
         mat = op.matrix
         if op.picking:
             scr = [view3d_utils.location_3d_to_region_2d(region, rv3d, mat @ c) for _, c in op.candidates]
+            hov = op.hover  # (label, local point, named index or None)
             for i, p in enumerate(scr):
-                if p is None or i == op.hover:
+                if p is None or (hov is not None and hov[2] == i):
                     continue
                 disc(p, 4.5 * ui, (1.0, 1.0, 1.0, 0.95))
                 ring(p, 5.5 * ui, (0.0, 0.0, 0.0, 0.8), 1.0)
-            if op.hover is not None and scr[op.hover] is not None:
-                p = scr[op.hover]
-                disc(p, 7 * ui, (0.3, 0.9, 0.3, 1.0))
-                ring(p, 11 * ui, (0.3, 0.9, 0.3, 1.0), 2.0)
-                label(p, op.candidates[op.hover][0])
+            if hov is not None:
+                p = view3d_utils.location_3d_to_region_2d(region, rv3d, mat @ hov[1])
+                if p is not None:
+                    disc(p, 7 * ui, (0.3, 0.9, 0.3, 1.0))
+                    ring(p, 11 * ui, (0.3, 0.9, 0.3, 1.0), 2.0)
+                    label(p, hov[0])
         else:
             p = view3d_utils.location_3d_to_region_2d(region, rv3d, mat @ op.base)
             if p is not None:
@@ -728,16 +784,19 @@ def make_place_operator():
 
         def pick_hover(self, context, event):
             region, rv3d = context.region, context.region_data
-            mouse = Vector((event.mouse_region_x, event.mouse_region_y))
-            best, bd = None, 1e9
-            for i, (_, c) in enumerate(self.candidates):
-                p = view3d_utils.location_3d_to_region_2d(region, rv3d, self.matrix @ c)
-                if p is None:
-                    continue
-                d = (p - mouse).length
-                if d < bd:
-                    best, bd = i, d
-            self.hover = best if bd < 120 * bpy.context.preferences.system.ui_scale else None
+            ui = bpy.context.preferences.system.ui_scale
+            named = np.array([tuple(c) for _, c in self.candidates], float).reshape(-1, 3)
+            pts, labels = free_points(self.type)
+            hit = nearest_point((event.mouse_region_x, event.mouse_region_y),
+                                project(named, self.matrix, region, rv3d), project(pts, self.matrix, region, rv3d),
+                                snap_px=12 * ui, reach_px=120 * ui)
+            if hit is None:
+                self.hover = None
+            elif hit[0] == "named":
+                name, c = self.candidates[hit[1]]
+                self.hover = (name, c.copy(), hit[1])
+            else:
+                self.hover = (labels[hit[1]], Vector(pts[hit[1]]), None)
 
         # --- events
         def _modal(self, context, event):
@@ -751,7 +810,7 @@ def make_place_operator():
                 if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
                     self.pick_hover(context, event)
                 elif event.type == "LEFTMOUSE" and event.value == "RELEASE" and self.hover is not None:
-                    self.base = self.candidates[self.hover][1].copy()
+                    self.base = self.hover[1].copy()
                     _base_memory[self.type.GlobalId] = self.base.copy()
                     self.picking = False
                     self.update_target(context, event)
