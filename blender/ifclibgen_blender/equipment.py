@@ -901,16 +901,45 @@ classes = [IFCLIB_OT_pick_equipment_type, IFCLIB_OT_equipment_from_selected,
            IFCLIB_OT_refresh_equipment_library, IFCLIB_PT_equipment]
 
 
-def make_classes():
+_late = []        # operator classes registered once Bonsai is loaded
+_late_tries = [0]
+
+
+def _bonsai_ready():
+    """Bonsai is fully imported. Importing bonsai.tool ourselves before Bonsai has
+    registered breaks Bonsai for the whole session (circular import leaves a partly
+    initialised bonsai.tool in sys.modules), so never trigger the import."""
+    import sys
+    m = sys.modules.get("bonsai.tool")
+    return m is not None and hasattr(m, "Ifc") and hasattr(m, "Blender")
+
+
+def _late_register():
+    if _late:
+        return None
+    if not _bonsai_ready():
+        _late_tries[0] += 1
+        return 0.5 if _late_tries[0] < 240 else None  # give up after 2 minutes (no Bonsai)
     try:
-        return [make_place_operator()]
-    except Exception:  # Bonsai missing or changed: the rest of the add-on still works
+        cls = make_place_operator()
+        bpy.utils.register_class(cls)
+        _late.append(cls)
+    except Exception:  # Bonsai changed: the rest of the add-on still works
         import traceback
         traceback.print_exc()
-        return []
+    return None
+
+
+def make_classes():
+    """Kept for the add-on's class list; the place operator is registered later, by
+    _late_register, after Bonsai."""
+    return []
 
 
 def register():
+    _late_tries[0] = 0
+    if not bpy.app.timers.is_registered(_late_register):
+        bpy.app.timers.register(_late_register, first_interval=0.1, persistent=True)
     S = bpy.types.Scene
     S.ifclib_equip_type = bpy.props.StringProperty(name="Type",
                                                    description="Equipment type: P:<GlobalId> or L:<GlobalId>:<library file>")
@@ -924,6 +953,14 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_late_register):
+        bpy.app.timers.unregister(_late_register)
+    for cls in _late:
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
+    _late.clear()
     _Preview.uninstall()
     for p in ("ifclib_equip_type", "ifclib_equip_recent", "ifclib_equip_height", "ifclib_equip_offset", "ifclib_equip_repeat"):
         if hasattr(bpy.types.Scene, p):
