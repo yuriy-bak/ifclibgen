@@ -1,6 +1,7 @@
 """Systems: spread a system along port connections, colour elements by system (IFC styles)."""
 
 import bpy
+from .ifcundo import ifc_undo
 
 
 def _bonsai():
@@ -75,6 +76,7 @@ def adopt(tool, elements):
     return sorted(joined)
 
 
+@ifc_undo
 class IFCLIB_OT_spread_system(bpy.types.Operator):
     """Put everything joined by ports to the active element into its system,
 up to elements of another system"""
@@ -108,6 +110,7 @@ up to elements of another system"""
         return {"FINISHED"}
 
 
+@ifc_undo
 class IFCLIB_OT_colour_by_system(bpy.types.Operator):
     """Colour every element by its system: one IFC style per system ("System: SA-1 …"),
 put on the element only, the material stays. Change a colour in the list below"""
@@ -142,6 +145,7 @@ put on the element only, the material stays. Change a colour in the list below""
         return {"FINISHED"}
 
 
+@ifc_undo
 class IFCLIB_OT_system_colour(bpy.types.Operator):
     """Change the colour of a system: every element of it follows"""
     bl_idname = "ifclib.system_colour"

@@ -7,6 +7,7 @@ import bpy
 
 from . import refit
 from .ducts import _bonsai, hint
+from .ifcundo import ifc_undo
 
 GROUP_ITEMS = [("BendRect", "Bend Rect", ""), ("BendRound", "Bend Round", ""), ("Tee", "Tee", ""),
                ("Tap", "Tap", ""), ("Transition", "Transition", "")]
@@ -222,6 +223,7 @@ def _selected_replaceable(context):
     return tool, el, False
 
 
+@ifc_undo
 class IFCLIB_OT_fitting_apply(bpy.types.Operator):
     """Rebuild the selected fitting with the values on the panel: values that differ from the
 project defaults are kept on the fitting as its own (they survive later changes of the route)"""
@@ -280,6 +282,7 @@ def _reselect(tool, context, el):
     reload(context)
 
 
+@ifc_undo
 class IFCLIB_OT_fitting_reset(bpy.types.Operator):
     """Put a standard fitting back in place of the selected ones: built from the sections of the joined
 segments with the project defaults; own values and the hand-chosen mark are dropped"""
@@ -311,6 +314,7 @@ segments with the project defaults; own values and the hand-chosen mark are drop
         return {"FINISHED"} if done else {"CANCELLED"}
 
 
+@ifc_undo
 class IFCLIB_OT_fitting_defaults_to_model(bpy.types.Operator):
     """Rebuild every standard duct fitting of the project with the current defaults: values set by
 hand on a fitting stay, fittings chosen by hand (Replace Fitting) are left alone"""
@@ -347,6 +351,7 @@ hand on a fitting stay, fittings chosen by hand (Replace Fitting) are left alone
         return {"FINISHED"}
 
 
+@ifc_undo
 class IFCLIB_OT_fitting_defaults_factory(bpy.types.Operator):
     """Put the project's fitting defaults back to the add-on's standard values
 (the model does not change until Apply Defaults to Model)"""
@@ -427,6 +432,7 @@ def _replace_types(self, context):
     return _replace_items
 
 
+@ifc_undo
 class IFCLIB_OT_replace_fitting(bpy.types.Operator):
     """Put another fitting type (from the project or the library folder) in place of the selected
 fitting: it docks by its ports onto the joined segments, which are trimmed or extended.

@@ -17,6 +17,7 @@ The same sizes give the same type (stable GlobalId), so types are reused.
 import math
 
 import bpy
+from .ifcundo import ifc_undo
 from mathutils import Matrix, Vector
 
 SEGMENT_CLASS = "IfcDuctSegmentType"
@@ -602,6 +603,7 @@ def _section(props, prefix=""):
     return Section.rect(getattr(props, prefix + "w"), getattr(props, prefix + "h"))
 
 
+@ifc_undo
 class IFCLIB_OT_duct_type(bpy.types.Operator):
     """Find or create the duct, pipe or cable tray type of this size and make it the active type: then draw with Shift+A"""
     bl_idname = "ifclib.duct_type"
@@ -704,6 +706,7 @@ def _size_props(prefix, label, w=250.0, h=300.0, d=160.0):
     }
 
 
+@ifc_undo
 class IFCLIB_OT_add_fitting(bpy.types.Operator):
     """Add a fitting or silencer of any size at the 3D cursor (inlet at the cursor, along the cursor's X), not joined to anything"""
     bl_idname = "ifclib.add_fitting"
@@ -786,6 +789,7 @@ def draw_size(lay, props, prefix):
         row.prop(props, prefix + "h")
 
 
+@ifc_undo
 class IFCLIB_OT_fitting_from_selection(bpy.types.Operator):
     """Join two selected duct segments with the fitting their position calls for:
 bend (ends at an angle), transition (in line), tee or tap (end of one on the side of the other)"""
@@ -850,6 +854,7 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
         return {"FINISHED"}
 
 
+@ifc_undo
 class IFCLIB_OT_insert_silencer(bpy.types.Operator):
     """Cut the selected duct segment and put a silencer of its size there, centred at the 3D cursor;
 both halves are trimmed and connected by ports"""
@@ -896,6 +901,7 @@ def active_silencer(context):
     return obj, el
 
 
+@ifc_undo
 class IFCLIB_OT_edit_silencer(bpy.types.Operator):
     """Change the length or body of the selected silencer. The chosen point stays in place,
 the ducts joined to it are stretched or shortened, connections are kept"""
@@ -959,6 +965,7 @@ def sections_run_api(tool):
     return lambda cmd, **kw: tool.Ifc.run(cmd, **kw)
 
 
+@ifc_undo
 class IFCLIB_OT_duct_rules(bpy.types.Operator):
     """Store the standard piece lengths and the minimum insert on every duct segment type of the project"""
     bl_idname = "ifclib.duct_rules"
@@ -993,6 +1000,7 @@ class IFCLIB_OT_duct_rules(bpy.types.Operator):
         return {"FINISHED"}
 
 
+@ifc_undo
 class IFCLIB_OT_duct_sections(bpy.types.Operator):
     """Split every straight duct into standard pieces and inserts, count connectors,
 store the split on each segment (LibGen_DuctSections) and show the summary"""

@@ -20,6 +20,7 @@ from mathutils import Matrix, Vector
 
 from .ducts import (TOL, Seg, _bonsai, _scale, connect_nearest, ensure_segment_type, port_world, segment_ports,
                     segments, set_keep, split_around, trim_to)
+from .ifcundo import ifc_undo
 
 FLEX_CLASS = "IfcDuctSegmentType"
 
@@ -257,6 +258,7 @@ def _sleeve_props():
     }
 
 
+@ifc_undo
 class IFCLIB_OT_flex_sleeve(bpy.types.Operator):
     """Flexible sleeve at a joint: the selected duct ends on a port of another element (e.g. an
 air handling unit spigot): cut the duct back and put a straight sleeve over the joint"""
@@ -306,6 +308,7 @@ def _is_flex(e):
     return t is not None and t.PredefinedType == "FLEXIBLESEGMENT"
 
 
+@ifc_undo
 class IFCLIB_OT_flex_connector(bpy.types.Operator):
     """Join the nearest free ports of the two selected elements with a flexible duct
 (fabric sleeve or flexible hose) along a smooth curve; straight when they face each other.
@@ -567,6 +570,7 @@ INLINE_CLASSES = ("IfcDamperType", "IfcDuctSilencerType", "IfcFilterType", "IfcF
                   "IfcAirTerminalBoxType")
 
 
+@ifc_undo
 class IFCLIB_OT_insert_damper(bpy.types.Operator):
     """Put a damper (or another in-line product) from the library into the selected duct at the 3D cursor:
 the list shows types whose ports fit this duct size"""
@@ -844,6 +848,7 @@ def _plenum_items(self, context):
     return out
 
 
+@ifc_undo
 class IFCLIB_OT_insert_terminal(bpy.types.Operator):
     """Air terminal (diffuser, grille) from the library, with a plenum box if chosen.
 On the free end of the selected duct nearest the 3D cursor, or at the 3D cursor (ceiling level, facing down)"""
