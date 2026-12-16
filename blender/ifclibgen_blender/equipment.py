@@ -326,6 +326,32 @@ def base_candidates(t, unit):
     return out
 
 
+_UNIT_FACTOR = {"MILLIMETERS": 0.001, "CENTIMETERS": 0.01, "METERS": 1.0, "KILOMETERS": 1000.0,
+                "MICROMETERS": 1e-6, "INCHES": 0.0254, "FEET": 0.3048, "THOU": 0.0000254, "MILES": 1609.344}
+_DIGITS = {"ZERO": "0", "ONE": "1", "TWO": "2", "THREE": "3", "FOUR": "4", "FIVE": "5", "SIX": "6",
+           "SEVEN": "7", "EIGHT": "8", "NINE": "9", "PERIOD": ".", "COMMA": ".", "MINUS": "-",
+           "NUMPAD_0": "0", "NUMPAD_1": "1", "NUMPAD_2": "2", "NUMPAD_3": "3", "NUMPAD_4": "4",
+           "NUMPAD_5": "5", "NUMPAD_6": "6", "NUMPAD_7": "7", "NUMPAD_8": "8", "NUMPAD_9": "9",
+           "NUMPAD_PERIOD": ".", "NUMPAD_MINUS": "-"}
+
+
+def typed_length(text, unit_settings):
+    """A typed number in the scene's display length unit, as metres (None while incomplete)."""
+    try:
+        v = float(text)
+    except ValueError:
+        return None
+    f = 1.0 if unit_settings.system == "NONE" else _UNIT_FACTOR.get(unit_settings.length_unit, 1.0)
+    return v * f / (unit_settings.scale_length or 1.0)
+
+
+def length_text(value, unit_settings):
+    f = 1.0 if unit_settings.system == "NONE" else _UNIT_FACTOR.get(unit_settings.length_unit, 1.0)
+    v = value * (unit_settings.scale_length or 1.0) / f
+    suffix = {"MILLIMETERS": " mm", "CENTIMETERS": " cm", "METERS": " m"}.get(unit_settings.length_unit, "")
+    return f"{v:g}{suffix}"
+
+
 def placement_matrix(target, angle, base):
     return Matrix.Translation(target) @ Matrix.Rotation(angle, 4, "Z") @ Matrix.Translation(-Vector(base))
 
@@ -594,6 +620,7 @@ def make_place_operator():
             self.hover = None
             self.placed = []
             self.repeat = sc.ifclib_equip_repeat
+            self.num = None  # typed offset while in Storey + Offset
             PolylineOperator.invoke(self, context, event)
             from bonsai.bim.module.model.decorator import PolylineDecorator
             PolylineDecorator.uninstall()  # its distance readout means nothing here
@@ -648,11 +675,18 @@ def make_place_operator():
             text = (f"LMB place  |  RMB/Esc stop  |  B base point  |  R +90°  |  F 180°  |  "
                     f"H height: {_HEIGHT_NAMES[self.height_mode]}  |  C at 3D cursor  |  "
                     f"Repeat: {'on' if self.repeat else 'off'}")
+            if self.height_mode == "STOREY":
+                text += "  |  type offset, Enter/Tab confirm, Backspace edit"
             if self.picking:
                 text = "Pick the point of the element that follows the mouse: LMB pick  |  RMB/Esc/B back"
             context.workspace.status_text_set(text)
             if context.area:
-                context.area.header_text_set(f"Place {self.type.Name}  —  height: {_HEIGHT_NAMES[self.height_mode]}")
+                h = _HEIGHT_NAMES[self.height_mode]
+                if self.height_mode == "STOREY":
+                    us = context.scene.unit_settings
+                    off = f"[{self.num}|]" if self.num is not None else length_text(context.scene.ifclib_equip_offset, us)
+                    h = f"Storey + {off}"
+                context.area.header_text_set(f"Place {self.type.Name}  —  height: {h}")
 
         def place(self, context, target):
             from .terminals import place_type
@@ -667,6 +701,30 @@ def make_place_operator():
             self.placed.append(obj)
             remember(context.scene, self.type.GlobalId)
             return obj
+
+        def type_offset(self, context, event):
+            """Numeric input of the storey offset; True if the key was used."""
+            ch = _DIGITS.get(event.type)
+            sc = context.scene
+            if ch is not None and not (event.ctrl or event.alt):
+                if ch == "-":
+                    t = self.num or ""
+                    self.num = t[1:] if t.startswith("-") else "-" + t
+                elif ch == "." and self.num and "." in self.num:
+                    return True
+                else:
+                    self.num = (self.num or "") + ch
+            elif event.type == "BACK_SPACE" and self.num is not None:
+                self.num = self.num[:-1]
+            elif event.type in {"RET", "NUMPAD_ENTER", "TAB"} and self.num is not None:
+                self.num = None
+                return True
+            else:
+                return False
+            v = typed_length(self.num, sc.unit_settings) if self.num not in (None, "", "-", ".", "-.") else 0.0
+            if v is not None:
+                sc.ifclib_equip_offset = v
+            return True
 
         def pick_hover(self, context, event):
             region, rv3d = context.region, context.region_data
@@ -684,7 +742,9 @@ def make_place_operator():
         # --- events
         def _modal(self, context, event):
             if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN", "TRACKPADZOOM",
-                              "NDOF_MOTION"} or event.type.startswith(("NDOF", "NUMPAD")):
+                              "NDOF_MOTION"} or event.type.startswith("NDOF") or (
+                    event.type.startswith("NUMPAD") and not (self.height_mode == "STOREY" and not self.picking
+                                                             and (event.type in _DIGITS or event.type == "NUMPAD_ENTER"))):
                 return {"PASS_THROUGH"}
 
             if self.picking:
@@ -697,6 +757,12 @@ def make_place_operator():
                     self.update_target(context, event)
                 elif event.value == "PRESS" and event.type in {"RIGHTMOUSE", "ESC", "B"}:
                     self.picking = False
+                self.status(context)
+                tool.Blender.update_viewport()
+                return {"RUNNING_MODAL"}
+
+            if self.height_mode == "STOREY" and event.value == "PRESS" and self.type_offset(context, event):
+                self.update_target(context, event)
                 self.status(context)
                 tool.Blender.update_viewport()
                 return {"RUNNING_MODAL"}
@@ -715,10 +781,14 @@ def make_place_operator():
                 elif event.type == "H":
                     keys = [k for k, _, _ in HEIGHT_MODES]
                     self.height_mode = keys[(keys.index(self.height_mode) + 1) % len(keys)]
+                    context.scene.ifclib_equip_height = self.height_mode
+                    self.num = None
                 elif event.type == "C":
                     self.place(context, context.scene.cursor.location.copy())
                     if not self.repeat:
                         return self.finish(context, {"FINISHED"})
+                elif event.type in {"RIGHTMOUSE", "ESC"} and self.num is not None:
+                    self.num = None
                 elif event.type in {"RIGHTMOUSE", "ESC"}:
                     return self.finish(context, {"FINISHED"} if self.placed else {"CANCELLED"})
 
