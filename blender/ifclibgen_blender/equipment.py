@@ -50,41 +50,148 @@ def is_equipment(t):
     return t.is_a("IfcFurnishingElementType") or t.is_a("IfcBuildingElementProxyType")
 
 
-def equipment_types(tool):
-    """[(identifier, name, description)] — project types first, then library types not yet in the project."""
-    from .terminals import library_file, library_types
+_CLASS_SHORT = {"IfcUnitaryEquipmentType": "Unitary Equipment"}
+
+# recently placed types (GlobalId), newest first; also kept in the scene so it survives reopening
+_recent = []
+RECENT_MAX = 8
+
+
+def _short(cls):
+    return _CLASS_SHORT.get(cls) or (cls[3:-4] if cls.startswith("Ifc") and cls.endswith("Type") else cls)
+
+
+def recent_ids(scene=None):
+    if scene is not None and not _recent and getattr(scene, "ifclib_equip_recent", ""):
+        _recent.extend(g for g in scene.ifclib_equip_recent.split(",") if g)
+    return list(_recent)
+
+
+def remember(scene, gid):
+    if gid in _recent:
+        _recent.remove(gid)
+    _recent.insert(0, gid)
+    del _recent[RECENT_MAX:]
+    if scene is not None:
+        scene.ifclib_equip_recent = ",".join(_recent)
+
+
+def equipment_types(tool, scene=None):
+    """[(identifier, name, description, recent)]: recent types first, then project types,
+    then library types not yet in the project. Library rows come from the cached index,
+    no IFC file is opened."""
+    from .terminals import library_index
     ifc = tool.Ifc.get()
-    out = []
-    seen = set()
-    proj = [t for t in ifc.by_type("IfcTypeProduct") if is_equipment(t)]
-    for t in sorted(proj, key=lambda t: (t.Name or "").lower()):
-        seen.add(t.GlobalId)
-        out.append((f"P:{t.GlobalId}", t.Name or f"#{t.id()}", f"{t.is_a()} (in project)"))
+    rows = {}
+    order = []
+    for t in sorted((t for t in ifc.by_type("IfcTypeProduct") if is_equipment(t)),
+                    key=lambda t: (t.Name or "").lower()):
+        rows[t.GlobalId] = (f"P:{t.GlobalId}", f"{t.Name or '#' + str(t.id())} · {_short(t.is_a())} · project",
+                            f"{t.is_a()} in the project")
+        order.append(t.GlobalId)
     try:
-        lib = library_types(None)
+        lib = library_index()
     except Exception:
         lib = []
-    for path, gid, name, cls, _pre, _et in sorted(lib, key=lambda r: (r[2] or "").lower()):
-        if gid in seen:
+    for path, gid, name, cls, _pre, _et, eq in sorted(lib, key=lambda r: (r[2] or "").lower()):
+        if not eq or gid in rows:
             continue
-        try:
-            if not is_equipment(library_file(path).by_guid(gid)):
-                continue
-        except Exception:
-            continue
-        seen.add(gid)
-        out.append((f"L:{gid}:{path}", f"{name}  (library)", f"{cls} from {os.path.basename(path)}"))
+        rows[gid] = (f"L:{gid}:{path}", f"{name} · {_short(cls)} · library",
+                     f"{cls} from {os.path.basename(path)}")
+        order.append(gid)
+    rec = [g for g in recent_ids(scene) if g in rows]
+    out = [(*rows[g], True) for g in rec]
+    out += [(*rows[g], False) for g in order if g not in rec]
     return out
 
 
 def _type_items(self, context):
     tool = _bonsai()
-    rows = equipment_types(tool) if tool else []
-    items = [(i, n, d, "IMPORT" if i.startswith("L:") else "OBJECT_DATA", k) for k, (i, n, d) in enumerate(rows)]
+    rows = equipment_types(tool, context.scene if context else None) if tool else []
+    items = [(i, n, d, "TIME" if r else ("IMPORT" if i.startswith("L:") else "OBJECT_DATA"), k)
+             for k, (i, n, d, r) in enumerate(rows)]
     if not items:
         items = [("NONE", "No equipment types", "Add types to the project or the library folder", "INFO", 0)]
     _items[:] = items  # Blender needs the strings kept alive
     return _items
+
+
+def choice_label(choice):
+    if not choice:
+        return "Choose type…"
+    for i, n, *_ in _items:
+        if i == choice:
+            return n
+    tool = _bonsai()
+    if tool and choice.startswith("P:"):
+        try:
+            t = tool.Ifc.get().by_guid(choice[2:])
+            return f"{t.Name} · {_short(t.is_a())} · project"
+        except Exception:
+            pass
+    if choice.startswith("L:"):
+        from .terminals import library_index
+        gid = choice.split(":", 2)[1]
+        for r in library_index():
+            if r[1] == gid:
+                return f"{r[2]} · {_short(r[3])} · library"
+    return "Choose type…"
+
+
+class IFCLIB_OT_pick_equipment_type(bpy.types.Operator):
+    """Search equipment types of the project and the library folder"""
+    bl_idname = "ifclib.pick_equipment_type"
+    bl_label = "Equipment Type"
+    bl_property = "choice"
+    bl_options = {"INTERNAL"}
+
+    choice: bpy.props.EnumProperty(items=_type_items)
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        if self.choice != "NONE":
+            context.scene.ifclib_equip_type = self.choice
+        for area in context.screen.areas if context.screen else []:
+            area.tag_redraw()
+        return {"FINISHED"}
+
+
+class IFCLIB_OT_equipment_from_selected(bpy.types.Operator):
+    """Use the type of the active element (place another one like it)"""
+    bl_idname = "ifclib.equipment_from_selected"
+    bl_label = "From Selected"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        import ifcopenshell.util.element
+        tool = _bonsai()
+        obj = context.active_object
+        el = tool.Ifc.get_entity(obj) if tool and obj else None
+        t = None
+        if el is not None:
+            t = el if el.is_a("IfcTypeProduct") else ifcopenshell.util.element.get_type(el)
+        if t is None or not is_equipment(t):
+            self.report({"ERROR"}, "Select an element of an equipment type")
+            return {"CANCELLED"}
+        context.scene.ifclib_equip_type = f"P:{t.GlobalId}"
+        self.report({"INFO"}, t.Name or t.is_a())
+        return {"FINISHED"}
+
+
+class IFCLIB_OT_refresh_equipment_library(bpy.types.Operator):
+    """Read the library folder again (normally only changed files are re-read)"""
+    bl_idname = "ifclib.refresh_equipment_library"
+    bl_label = "Refresh Library"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        from .terminals import library_index
+        n = sum(1 for r in library_index(force=True) if r[6])
+        self.report({"INFO"}, f"{n} equipment types in the library")
+        return {"FINISHED"}
 
 
 def resolve_type(tool, choice):
@@ -340,6 +447,7 @@ def make_place_operator():
             if self.type is None:
                 self.report({"WARNING"}, "Choose an equipment type in the panel")
                 return {"CANCELLED"}
+            sc.ifclib_equip_type = f"P:{self.type.GlobalId}"  # a library type is in the project now
             self.unit = _scale(tool.Ifc.get())
             self.verts, self.tris, self.edges = type_geometry(self.type)
             self.candidates = base_candidates(self.type, self.unit)
@@ -427,6 +535,7 @@ def make_place_operator():
                     bonsai.core.spatial.assign_container(tool.Ifc, tool.Collector, tool.Spatial,
                                                          container=self.container, objs=[obj])
             self.placed.append(obj)
+            remember(context.scene, self.type.GlobalId)
             return obj
 
         def pick_hover(self, context, event):
@@ -515,7 +624,10 @@ class IFCLIB_PT_equipment(bpy.types.Panel):
             lay.label(text="Open an IFC project in Bonsai", icon="INFO")
             return
         sc = context.scene
-        lay.prop(sc, "ifclib_equip_type", text="")
+        row = lay.row(align=True)
+        row.operator("ifclib.pick_equipment_type", text=choice_label(sc.ifclib_equip_type), icon="VIEWZOOM")
+        row.operator("ifclib.equipment_from_selected", text="", icon="EYEDROPPER")
+        row.operator("ifclib.refresh_equipment_library", text="", icon="FILE_REFRESH")
         row = lay.row(align=True)
         row.prop(sc, "ifclib_equip_height", text="Height")
         if sc.ifclib_equip_height == "STOREY":
@@ -526,7 +638,8 @@ class IFCLIB_PT_equipment(bpy.types.Panel):
         hint(lay, "B base point · R/F turn · H height · C cursor")
 
 
-classes = [IFCLIB_PT_equipment]
+classes = [IFCLIB_OT_pick_equipment_type, IFCLIB_OT_equipment_from_selected,
+           IFCLIB_OT_refresh_equipment_library, IFCLIB_PT_equipment]
 
 
 def make_classes():
@@ -540,8 +653,9 @@ def make_classes():
 
 def register():
     S = bpy.types.Scene
-    S.ifclib_equip_type = bpy.props.EnumProperty(name="Type", items=_type_items,
-                                                 description="Equipment type: from the project or the library folder")
+    S.ifclib_equip_type = bpy.props.StringProperty(name="Type",
+                                                   description="Equipment type: P:<GlobalId> or L:<GlobalId>:<library file>")
+    S.ifclib_equip_recent = bpy.props.StringProperty(name="Recent equipment types")
     S.ifclib_equip_height = bpy.props.EnumProperty(name="Height", items=HEIGHT_MODES, default="CLICK",
                                                    description="Where the height comes from (H while placing)")
     S.ifclib_equip_offset = bpy.props.FloatProperty(name="Offset", subtype="DISTANCE", default=0.0,
@@ -552,6 +666,6 @@ def register():
 
 def unregister():
     _Preview.uninstall()
-    for p in ("ifclib_equip_type", "ifclib_equip_height", "ifclib_equip_offset", "ifclib_equip_repeat"):
+    for p in ("ifclib_equip_type", "ifclib_equip_recent", "ifclib_equip_height", "ifclib_equip_offset", "ifclib_equip_repeat"):
         if hasattr(bpy.types.Scene, p):
             delattr(bpy.types.Scene, p)
