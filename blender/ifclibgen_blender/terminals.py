@@ -9,6 +9,7 @@ a free duct end, or at the 3D cursor; then join with Flex Connector if wanted.
 """
 
 import glob
+import json
 import math
 import os
 
@@ -346,32 +347,105 @@ If a duct already ends on the other element's port: cut it back and put a sleeve
 # --------------------------------------------------------------------------
 # library types
 
-_cache = {}
+# The library folder is indexed once into a small JSON file (types, classes,
+# equipment flag) next to the add-on's user data; a file is read again only when its
+# date or size changes. IFC files themselves are opened only when a type is used.
+_index = {}      # path -> {"stamp": [mtime, size], "schema": str, "rows": [...]}
+_files = {}      # path -> (stamp, ifcopenshell.file)
+_index_loaded = [False]
+INDEX_VERSION = 1
+
+
+def _index_path():
+    try:
+        d = bpy.utils.extension_path_user(__package__, create=True)
+    except Exception:
+        d = os.path.join(bpy.utils.user_resource("CONFIG"), "ifclibgen")
+        os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "library_index.json")
+
+
+def _load_index():
+    if _index_loaded[0]:
+        return
+    _index_loaded[0] = True
+    try:
+        with open(_index_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("version") == INDEX_VERSION:
+            _index.update(data.get("files", {}))
+    except Exception:
+        pass
+
+
+def _save_index():
+    try:
+        with open(_index_path(), "w", encoding="utf-8") as fh:
+            json.dump({"version": INDEX_VERSION, "files": _index}, fh)
+    except Exception:
+        pass
+
+
+def _stamp(path):
+    st = os.stat(path)
+    return [st.st_mtime, st.st_size]
+
+
+def _open(path, stamp):
+    import ifcopenshell
+    got = _files.get(path)
+    if got and got[0] == stamp:
+        return got[1]
+    f = ifcopenshell.open(path)
+    _files[path] = (stamp, f)
+    return f
+
+
+def _index_file(path, stamp):
+    from .equipment import is_equipment
+    f = _open(path, stamp)
+    rows = [[t.GlobalId, t.Name, t.is_a(), getattr(t, "PredefinedType", None),
+             getattr(t, "ElementType", None), bool(is_equipment(t))] for t in f.by_type("IfcTypeProduct")]
+    return {"stamp": stamp, "schema": f.schema, "rows": rows}
+
+
+def library_index(force=False):
+    """[(path, gid, name, class, predefined, element type, is equipment)] of all library types."""
+    from .props import library_dir
+    _load_index()
+    if force:
+        _index.clear()
+        _files.clear()
+    paths = sorted(glob.glob(os.path.join(library_dir(), "*.ifc")))
+    changed = False
+    for path in paths:
+        try:
+            stamp = _stamp(path)
+        except OSError:
+            continue
+        ent = _index.get(path)
+        if not ent or ent.get("stamp") != stamp:
+            try:
+                _index[path] = _index_file(path, stamp)
+            except Exception:
+                continue
+            changed = True
+    for path in [p for p in _index if p not in paths]:
+        del _index[path]
+        changed = True
+    if changed:
+        _save_index()
+    return [(path, *r) for path in paths if path in _index for r in _index[path]["rows"]]
 
 
 def library_types(classes):
-    """[(file path, GlobalId, name, class, predefined)] of types of these classes in the library folder."""
-    import ifcopenshell
-    from .props import library_dir
-    out = []
-    for path in sorted(glob.glob(os.path.join(library_dir(), "*.ifc"))):
-        key = (path, os.path.getmtime(path))
-        if key not in _cache:
-            f = ifcopenshell.open(path)
-            _cache[key] = (f, [(t.GlobalId, t.Name, t.is_a(), getattr(t, "PredefinedType", None),
-                                getattr(t, "ElementType", None)) for t in f.by_type("IfcTypeProduct")])
-        for gid, name, cls, pre, et in _cache[key][1]:
-            if classes is None or cls in classes:
-                out.append((path, gid, name, cls, pre, et))
-    return out
+    """[(file path, GlobalId, name, class, predefined, element type)] of types of these classes
+    in the library folder (all classes when None)."""
+    return [r[:6] for r in library_index() if classes is None or r[3] in classes]
 
 
 def library_file(path):
-    for (p, _), (f, _) in _cache.items():
-        if p == path:
-            return f
-    library_types(())
-    return next(f for (p, _), (f, _) in _cache.items() if p == path)
+    return _open(path, _stamp(path))
 
 
 def type_ports(t, unit):
