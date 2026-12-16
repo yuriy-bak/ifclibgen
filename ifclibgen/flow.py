@@ -36,7 +36,7 @@ from . import systems as S
 from .update import _match_ports, _type_ports, world_matrix
 
 SOURCE, SINK = "SOURCE", "SINK"
-FROM, TO = "FROM", "TO"
+FROM, TO, PORTS = "FROM", "TO", "PORTS"  # PORTS: a product sets every network by its inlets/outlets
 PSET = "LibGen_Flow"
 
 EXHAUST_TYPES = ("EXHAUST",)
@@ -178,6 +178,8 @@ def orient(f, start, mode=FROM, port=None, system=None, overwrite=True, remember
     Returns the set of changed ports."""
     if system is None:
         system = _system_of(start)
+    if mode == PORTS:
+        return _orient_by_ports(f, start, system, overwrite, remember, run_api)
     entries = _start_entries(start, mode, port)
     entry = SINK if mode == FROM else SOURCE
     changed = set()
@@ -199,6 +201,40 @@ def orient(f, start, mode=FROM, port=None, system=None, overwrite=True, remember
         else:
             _set(p, flip(entry), changed)  # another free end of the start element
 
+    _walk(todo, seen, system, overwrite, changed)
+
+    if remember and system is not None:
+        remember_start(f, system, start, port if port is not None else _single(entries), mode, run_api)
+    return changed
+
+
+def _orient_by_ports(f, start, system, overwrite, remember, run_api):
+    """Every network joined to a directed product (a unit, a VFL) gets its flow from the
+    product's own inlets (SINK) and outlets (SOURCE), whatever system each is in."""
+    r = roles(start)
+    if not r:
+        raise ValueError("this element has no inlets or outlets in its type: use From Here / To Here")
+    changed = set()
+    seen = {start.id()}
+    for p in ports(start):
+        d = r.get(p)
+        if d is None:
+            continue
+        _set(p, d, changed)
+        q = partner(p)
+        if q is None:
+            continue
+        # a unit in several systems is their border: each network is walked in its own system
+        net = system if system is not None else _system_of(port_element(q))
+        _walk(deque([(q, flip(d))]), seen, net, overwrite, changed)
+    if remember:
+        for s in S.element_systems(start):
+            remember_start(f, s, start, None, PORTS, run_api)
+    return changed
+
+
+def _walk(todo, seen, system, overwrite, changed):
+    """Carry the flow on from (port, direction) pairs through the joined elements."""
     while todo:
         p, d = todo.popleft()
         e = port_element(p)
@@ -223,10 +259,6 @@ def orient(f, start, mode=FROM, port=None, system=None, overwrite=True, remember
             r = partner(q)
             if r is not None:
                 todo.append((r, flip(q.FlowDirection)))
-
-    if remember and system is not None:
-        remember_start(f, system, start, port if port is not None else _single(entries), mode, run_api)
-    return changed
 
 
 def _single(entries):
@@ -278,6 +310,8 @@ def auto_start(f, system):
     if len(cands) != 1:
         raise ValueError(f"{system.Name}: {len(cands) or 'no'} open ends or units, pick the start by hand")
     e, p = cands[0]
+    if p is None:
+        return e, None, PORTS  # a unit: its own inlets and outlets say it
     return e, p, (FROM if kind == "supply" else TO)
 
 

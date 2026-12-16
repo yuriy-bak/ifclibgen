@@ -272,3 +272,53 @@ def test_device_side_toward_main():
     assert FL.device_toward_main(v) is True  # body at the Inlet, the Inlet faces the tee
     n, v = _branch(1)
     assert FL.device_toward_main(v) is False  # body at the Outlet, toward the terminal
+
+
+def unit(n):
+    """A unit along X: Extract in at x=0 (SINK), Supply out at x=1000 (SOURCE), in its type."""
+    t = n.run("root.create_entity", ifc_class="IfcUnitaryEquipmentType", name="AHU")
+    for name, x, d in (("Extract", 0, "SINK"), ("Supply", 1000, "SOURCE")):
+        p = n.run("root.create_entity", ifc_class="IfcDistributionPort")
+        p.Name, p.FlowDirection = name, d
+        n.run("nest.assign_object", related_objects=[p], relating_object=t)
+        n._place(p, (x, 0, 0), z=(1 if x else -1, 0, 0))
+    e = n.run("root.create_entity", ifc_class="IfcUnitaryEquipment")
+    n.run("type.assign_type", related_objects=[e], relating_type=t)
+    n._place(e, (0, 0, 0))
+    for x in (0, 1000):
+        p = n.run("system.add_port", element=e)
+        p.FlowDirection = "NOTDEFINED"
+        n._place(p, (x, 0, 0), z=(1 if x else -1, 0, 0))
+    return e
+
+
+def test_orient_by_ports_sets_every_network():
+    n = Net()
+    u = unit(n)
+    ea1, ea2 = n.seg((-1000, 0, 0), (0, 0, 0)), n.seg((-2000, 0, 0), (-1000, 0, 0))
+    sa = n.seg((1000, 0, 0), (2000, 0, 0))
+    for a, b in ((u, ea1), (ea1, ea2), (u, sa)):
+        n.join(a, b)
+    se = n.system("EA-1 Extract Air", [ea1, ea2, u], "EXHAUST")
+    ss = n.system("SA-1 Supply Air", [sa, u], "VENTILATION")
+    # a wrong start before: air pushed away from the unit into the extract duct
+    FL.orient(n.f, ea1, FL.FROM, port=next(p for p in FL.ports(ea1) if FL.port_element(FL.partner(p)) == u))
+    assert FL.check([u, ea1, ea2, sa])
+    FL.orient(n.f, u, FL.PORTS)
+    assert FL.check([u, ea1, ea2, sa]) == []
+    # air goes from the far extract end to the unit and away from it in the supply duct
+    far = next(p for p in FL.ports(ea2) if FL.partner(p) is None)
+    assert far.FlowDirection == "SINK"
+    assert [p.FlowDirection for p in FL.ports(sa) if FL.partner(p) is None] == ["SOURCE"]
+    for s in (se, ss):
+        assert FL.stored_start(n.f, s)[2] == FL.PORTS
+    term = n.element("IfcAirTerminal", [(2000, 0, 0)])
+    n.join(sa, term)
+    n.run("system.assign_system", products=[term], system=ss)
+    assert FL.auto_start(n.f, ss)[:3:2] == (u, FL.PORTS)
+
+
+def test_orient_by_ports_needs_a_directed_product():
+    n, s, A, B, C, D, T = tree()
+    with pytest.raises(ValueError):
+        FL.orient(n.f, B, FL.PORTS)

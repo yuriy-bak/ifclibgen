@@ -153,7 +153,8 @@ Pick the end segment, a terminal or the unit"""
     bl_label = "Set Flow"
     bl_options = {"REGISTER", "UNDO"}
     mode: bpy.props.EnumProperty(items=[("FROM", "From Here", "The air goes away from the active element"),
-                                        ("TO", "To Here", "The air comes to the active element")])
+                                        ("TO", "To Here", "The air comes to the active element"),
+                                        ("PORTS", "By Ports", "Directions from the product's own inlets and outlets")])
 
     @classmethod
     def poll(cls, context):
@@ -164,7 +165,9 @@ Pick the end segment, a terminal or the unit"""
         return {"FROM": "The air goes away from the active element through the whole network joined to it "
                         "(supply: pick the unit or the open end where the network is fed)",
                 "TO": "The air comes to the active element from the whole network joined to it "
-                      "(exhaust: pick the unit or the open end that goes to a shaft or central exhaust)"}[props.mode]
+                      "(exhaust: pick the unit or the open end that goes to a shaft or central exhaust)",
+                "PORTS": "Directions from this product's inlets and outlets, "
+                         "for every network joined to it"}[props.mode]
 
     def run(self, context):
         tool, el = active_element(context)
@@ -586,6 +589,24 @@ def flow_words(el):
     return f"Flow: {ins} in, {len(ports) - ins} out"
 
 
+_directed_cache = {}
+
+
+def _directed(el):
+    """Has the element's type inlets/outlets? (kept per element and type: the panel redraws often)"""
+    import ifcopenshell.util.element
+    t = ifcopenshell.util.element.get_type(el)
+    key = (el.id(), t.id() if t is not None else 0, len(el.file.by_type("IfcDistributionPort")))
+    if key not in _directed_cache:
+        if len(_directed_cache) > 500:
+            _directed_cache.clear()
+        try:
+            _directed_cache[key] = _flow().is_directed(el)
+        except Exception:
+            _directed_cache[key] = False
+    return _directed_cache[key]
+
+
 class IFCLIB_PT_flow(bpy.types.Panel):
     bl_label = "Flow Direction"
     bl_space_type = "VIEW_3D"
@@ -613,8 +634,11 @@ class IFCLIB_PT_flow(bpy.types.Panel):
                 pass
         col = lay.column(align=True)
         row = col.row(align=True)
-        row.operator("ifclib.flow_set", text="From Here", icon="EXPORT").mode = "FROM"
-        row.operator("ifclib.flow_set", text="To Here", icon="IMPORT").mode = "TO"
+        if el is not None and _directed(el):
+            row.operator("ifclib.flow_set", text="Set Flow by Ports", icon="PLUGIN").mode = "PORTS"
+        else:
+            row.operator("ifclib.flow_set", text="From Here", icon="EXPORT").mode = "FROM"
+            row.operator("ifclib.flow_set", text="To Here", icon="IMPORT").mode = "TO"
         row = col.row(align=True)
         row.operator("ifclib.flow_auto", text="By System", icon="AUTO").everything = False
         row.operator("ifclib.flow_auto", text="All Systems").everything = True
