@@ -1,0 +1,557 @@
+"""Place equipment by click: a type from the project or the library folder, with a
+live preview under the mouse.
+
+XY comes from Bonsai's snapping (walls, pipes, underlay lines). The height:
+  CLICK   - Z of the snapped point; with no object under the mouse, Z of the 3D cursor
+  CURSOR  - Z of the 3D cursor (put it on the slab soffit once, then click in plan)
+  STOREY  - storey elevation (Location Z of the storey) + offset
+H cycles the height source while placing. The element turns with the selected wall
+(along its axis) or along the main horizontal axis of another selected object;
+R adds 90 deg, F 180 deg. B picks the point of the element that follows the mouse
+(type origin, bounding box corners / edge middles, port centres) and remembers it
+per type for the session. C places at the 3D cursor. LMB places, RMB / Esc stops.
+Repeat (panel) keeps placing until RMB / Esc.
+"""
+
+import math
+import os
+
+import bpy
+import gpu
+import numpy as np
+from bpy_extras import view3d_utils
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
+
+from .ducts import _bonsai, _scale, hint
+
+HEIGHT_MODES = [
+    ("CLICK", "Click Point", "Height of the snapped point; 3D cursor height when nothing is under the mouse"),
+    ("CURSOR", "3D Cursor", "Height of the 3D cursor"),
+    ("STOREY", "Storey + Offset", "Storey elevation (its Location Z) plus the offset"),
+]
+_HEIGHT_NAMES = {k: n for k, n, _ in HEIGHT_MODES}
+
+# remembered base point (type-local, metres) per type GlobalId, for this session
+_base_memory = {}
+_geom_cache = {}
+_items = []
+
+
+# --------------------------------------------------------------------------
+# types
+
+
+def is_equipment(t):
+    """Types placed as single elements: distribution elements other than segments and
+    fittings (equipment, terminals, devices, controllers), furniture and proxies."""
+    if t.is_a("IfcDistributionElementType"):
+        return not (t.is_a("IfcFlowSegmentType") or t.is_a("IfcFlowFittingType"))
+    return t.is_a("IfcFurnishingElementType") or t.is_a("IfcBuildingElementProxyType")
+
+
+def equipment_types(tool):
+    """[(identifier, name, description)] — project types first, then library types not yet in the project."""
+    from .terminals import library_file, library_types
+    ifc = tool.Ifc.get()
+    out = []
+    seen = set()
+    proj = [t for t in ifc.by_type("IfcTypeProduct") if is_equipment(t)]
+    for t in sorted(proj, key=lambda t: (t.Name or "").lower()):
+        seen.add(t.GlobalId)
+        out.append((f"P:{t.GlobalId}", t.Name or f"#{t.id()}", f"{t.is_a()} (in project)"))
+    try:
+        lib = library_types(None)
+    except Exception:
+        lib = []
+    for path, gid, name, cls, _pre, _et in sorted(lib, key=lambda r: (r[2] or "").lower()):
+        if gid in seen:
+            continue
+        try:
+            if not is_equipment(library_file(path).by_guid(gid)):
+                continue
+        except Exception:
+            continue
+        seen.add(gid)
+        out.append((f"L:{gid}:{path}", f"{name}  (library)", f"{cls} from {os.path.basename(path)}"))
+    return out
+
+
+def _type_items(self, context):
+    tool = _bonsai()
+    rows = equipment_types(tool) if tool else []
+    items = [(i, n, d, "IMPORT" if i.startswith("L:") else "OBJECT_DATA", k) for k, (i, n, d) in enumerate(rows)]
+    if not items:
+        items = [("NONE", "No equipment types", "Add types to the project or the library folder", "INFO", 0)]
+    _items[:] = items  # Blender needs the strings kept alive
+    return _items
+
+
+def resolve_type(tool, choice):
+    """The type entity for a panel choice; a library type is appended to the project."""
+    ifc = tool.Ifc.get()
+    if not choice or choice == "NONE":
+        return None
+    kind, rest = choice.split(":", 1)
+    if kind == "P":
+        try:
+            return ifc.by_guid(rest)
+        except RuntimeError:
+            return None
+    gid, path = rest.split(":", 1)
+    from .terminals import ensure_library_type
+    return ensure_library_type(tool, path, gid)
+
+
+# --------------------------------------------------------------------------
+# geometry of a type (metres, type coordinates)
+
+
+def type_geometry(t):
+    """(verts Nx3, tris Mx3, edges Kx2) of the type's Body, in metres; cached per type."""
+    import ifcopenshell.geom
+    import ifcopenshell.util.placement
+    key = (id(t.file), t.id())
+    if key in _geom_cache:
+        return _geom_cache[key]
+    verts = np.zeros((0, 3))
+    tris = np.zeros((0, 3), int)
+    edges = np.zeros((0, 2), int)
+    maps = [m for m in (t.RepresentationMaps or [])
+            if (m.MappedRepresentation.RepresentationIdentifier or "Body") == "Body"]
+    if maps:
+        rm = maps[0]
+        s = ifcopenshell.geom.settings()
+        try:
+            sh = ifcopenshell.geom.create_shape(s, rm.MappedRepresentation)
+            verts = np.array(sh.verts, float).reshape(-1, 3)
+            tris = np.array(sh.faces, int).reshape(-1, 3)
+            edges = np.array(sh.edges, int).reshape(-1, 2) if len(sh.edges) else edges
+            origin = rm.MappingOrigin
+            if origin is not None and origin.is_a("IfcAxis2Placement3D"):
+                m = np.array(ifcopenshell.util.placement.get_axis2placement(origin), float)
+                m[:3, 3] *= _scale(t.file)
+                verts = verts @ m[:3, :3].T + m[:3, 3]
+        except Exception:
+            pass
+    _geom_cache[key] = (verts, tris, edges)
+    return _geom_cache[key]
+
+
+def base_candidates(t, unit):
+    """[(label, local Vector)] — points of the element that can follow the mouse."""
+    from .terminals import type_ports
+    verts, _, _ = type_geometry(t)
+    out = [("Origin", Vector((0.0, 0.0, 0.0)))]
+    if len(verts):
+        lo, hi = verts.min(0), verts.max(0)
+        mid = (lo + hi) / 2
+        for zname, z in (("top", hi[2]), ("bottom", lo[2])):
+            out.append((f"Centre {zname}", Vector((mid[0], mid[1], z))))
+            for xn, x in (("-X", lo[0]), ("+X", hi[0])):
+                for yn, y in (("-Y", lo[1]), ("+Y", hi[1])):
+                    out.append((f"Corner {xn}{yn} {zname}", Vector((x, y, z))))
+            for xn, x in (("-X", lo[0]), ("+X", hi[0])):
+                out.append((f"Side {xn} {zname}", Vector((x, mid[1], z))))
+            for yn, y in (("-Y", lo[1]), ("+Y", hi[1])):
+                out.append((f"Side {yn} {zname}", Vector((mid[0], y, z))))
+    try:
+        for name, m, _sec in type_ports(t, unit):
+            out.append((f"Port {name}", Vector(m[:3, 3])))
+    except Exception:
+        pass
+    return out
+
+
+def placement_matrix(target, angle, base):
+    return Matrix.Translation(target) @ Matrix.Rotation(angle, 4, "Z") @ Matrix.Translation(-Vector(base))
+
+
+# --------------------------------------------------------------------------
+# orientation and storey from the selection
+
+
+def reference_angle(tool, obj):
+    """Angle (rad, about Z) to turn the element by, from a selected object; None if it has no clear axis."""
+    if obj is None:
+        return None
+    mw = obj.matrix_world
+    el = tool.Ifc.get_entity(obj)
+    if el is not None and el.is_a("IfcWall"):
+        x = mw.col[0].to_3d()
+        if x.xy.length > 1e-6:
+            return math.atan2(x.y, x.x)
+    dims = obj.dimensions
+    cands = []
+    for i in range(3):
+        axis = mw.col[i].to_3d().normalized() if mw.col[i].to_3d().length > 1e-9 else Vector()
+        h = axis.xy.length
+        cands.append((dims[i] * h, axis))
+    cands.sort(key=lambda c: -c[0])
+    best, second = cands[0], cands[1]
+    if best[0] <= 1e-6 or best[0] < 1.05 * second[0]:
+        return None
+    a = best[1]
+    return math.atan2(a.y, a.x)
+
+
+def reference_container(tool, obj):
+    import ifcopenshell.util.element
+    el = tool.Ifc.get_entity(obj) if obj is not None else None
+    if el is not None:
+        c = ifcopenshell.util.element.get_container(el)
+        if c is not None:
+            return c
+    return tool.Root.get_default_container()
+
+
+def storey_z(tool, container):
+    if container is None:
+        return 0.0
+    o = tool.Ifc.get_object(container)
+    return o.matrix_world.translation.z if o is not None else 0.0
+
+
+def ray_to_z(context, xy, z):
+    region, rv3d = context.region, context.region_data
+    origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, xy)
+    direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, xy)
+    if abs(direction.z) < 1e-9:
+        return None
+    t = (z - origin.z) / direction.z
+    if t < 0 and rv3d.is_perspective:
+        return None
+    return origin + direction * t
+
+
+# --------------------------------------------------------------------------
+# drawing
+
+
+class _Preview:
+    handler = None
+    op = None
+
+    @classmethod
+    def install(cls, op):
+        cls.op = op
+        if cls.handler is None:
+            cls.handler = bpy.types.SpaceView3D.draw_handler_add(cls.draw, (), "WINDOW", "POST_VIEW")
+
+    @classmethod
+    def uninstall(cls):
+        if cls.handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(cls.handler, "WINDOW")
+        cls.handler = None
+        cls.op = None
+
+    @classmethod
+    def draw(cls):
+        op = cls.op
+        if op is None or op.matrix is None:
+            return
+        try:
+            cls._draw(op)
+        except ReferenceError:
+            cls.uninstall()
+
+    @staticmethod
+    def _draw(op):
+        context = bpy.context
+        prefs_color = (0.95, 0.55, 0.1, 1.0)
+        m = np.array(op.matrix, float)
+        verts = op.verts @ m[:3, :3].T + m[:3, 3] if len(op.verts) else op.verts
+        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_test_set("LESS_EQUAL")
+        if len(op.tris):
+            sh = gpu.shader.from_builtin("UNIFORM_COLOR")
+            b = batch_for_shader(sh, "TRIS", {"pos": [tuple(v) for v in verts]}, indices=[tuple(f) for f in op.tris])
+            sh.uniform_float("color", (prefs_color[0], prefs_color[1], prefs_color[2], 0.25))
+            b.draw(sh)
+        line = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+        line.uniform_float("viewportSize", (context.region.width, context.region.height))
+        line.uniform_float("lineWidth", 1.5)
+        line.uniform_float("color", prefs_color)
+        if len(op.edges):
+            b = batch_for_shader(line, "LINES", {"pos": [tuple(v) for v in verts]}, indices=[tuple(e) for e in op.edges])
+            b.draw(line)
+        gpu.state.depth_test_set("NONE")
+        pts = gpu.shader.from_builtin("UNIFORM_COLOR")
+        mat = op.matrix
+        if op.picking:
+            allp = [tuple(mat @ c) for _, c in op.candidates]
+            gpu.state.point_size_set(7)
+            b = batch_for_shader(pts, "POINTS", {"pos": allp})
+            pts.uniform_float("color", (1, 1, 1, 0.9))
+            b.draw(pts)
+            if op.hover is not None:
+                gpu.state.point_size_set(13)
+                b = batch_for_shader(pts, "POINTS", {"pos": [allp[op.hover]]})
+                pts.uniform_float("color", (0.3, 0.9, 0.3, 1))
+                b.draw(pts)
+        else:
+            gpu.state.point_size_set(10)
+            b = batch_for_shader(pts, "POINTS", {"pos": [tuple(mat @ op.base)]})
+            pts.uniform_float("color", (0.3, 0.9, 0.3, 1))
+            b.draw(pts)
+        gpu.state.point_size_set(1)
+        gpu.state.blend_set("NONE")
+
+
+# --------------------------------------------------------------------------
+# operator
+
+
+def _polyline_operator():
+    from bonsai.bim.module.model.polyline import PolylineOperator
+    return PolylineOperator
+
+
+def make_place_operator():
+    import bonsai.tool as tool
+    from bonsai.bim.ifc import IfcStore
+    PolylineOperator = _polyline_operator()
+
+    class IFCLIB_OT_place_equipment(bpy.types.Operator, PolylineOperator, tool.Ifc.Operator):
+        bl_idname = "ifclib.place_equipment"
+        bl_label = "Place Equipment"
+        bl_description = ("Place the chosen type by clicking, with a preview. LMB place, RMB/Esc stop, "
+                          "B base point, R +90°, F 180°, H height source, C at 3D cursor")
+        bl_options = {"REGISTER", "UNDO"}
+
+        @classmethod
+        def poll(cls, context):
+            return context.space_data is not None and context.space_data.type == "VIEW_3D" and _bonsai() is not None
+
+        def __init__(self, *args, **kwargs):
+            bpy.types.Operator.__init__(self, *args, **kwargs)
+            PolylineOperator.__init__(self)
+
+        # --- lifecycle
+        def invoke(self, context, event):
+            return IfcStore.execute_ifc_operator(self, context, event, method="INVOKE")
+
+        def modal(self, context, event):
+            return IfcStore.execute_ifc_operator(self, context, event, method="MODAL")
+
+        def _invoke(self, context, event):
+            sc = context.scene
+            self.type = resolve_type(tool, sc.ifclib_equip_type)
+            if self.type is None:
+                self.report({"WARNING"}, "Choose an equipment type in the panel")
+                return {"CANCELLED"}
+            self.unit = _scale(tool.Ifc.get())
+            self.verts, self.tris, self.edges = type_geometry(self.type)
+            self.candidates = base_candidates(self.type, self.unit)
+            self.base = _base_memory.get(self.type.GlobalId, Vector((0.0, 0.0, 0.0))).copy()
+            sel = context.active_object if context.active_object and context.active_object.select_get() else \
+                (context.selected_objects[0] if context.selected_objects else None)
+            self.ref_angle = reference_angle(tool, sel) or 0.0
+            self.turn = 0.0
+            self.container = reference_container(tool, sel)
+            self.height_mode = sc.ifclib_equip_height
+            self.matrix = None
+            self.target = None
+            self.picking = False
+            self.hover = None
+            self.placed = []
+            self.repeat = sc.ifclib_equip_repeat
+            PolylineOperator.invoke(self, context, event)
+            from bonsai.bim.module.model.decorator import PolylineDecorator
+            PolylineDecorator.uninstall()  # its distance readout means nothing here
+            self.tool_state.plane_method = "XY"
+            _Preview.install(self)
+            self.update_target(context, event)
+            self.status(context)
+            return {"RUNNING_MODAL"}
+
+        def finish(self, context, result):
+            _Preview.uninstall()
+            self.cleanup(context)
+            if context.area:
+                context.area.header_text_set(None)
+            bpy.ops.object.select_all(action="DESELECT")
+            for o in self.placed:
+                try:
+                    o.select_set(True)
+                    context.view_layer.objects.active = o
+                except ReferenceError:
+                    pass
+            tool.Blender.update_viewport()
+            return result
+
+        # --- helpers
+        def angle(self):
+            return self.ref_angle + self.turn
+
+        def height_z(self):
+            sc = bpy.context.scene
+            if self.height_mode == "STOREY":
+                return storey_z(tool, self.container) + sc.ifclib_equip_offset
+            return sc.cursor.location.z
+
+        def update_target(self, context, event):
+            snap = self.snapping_points[0] if self.snapping_points else None
+            xy = (event.mouse_region_x, event.mouse_region_y)
+            on_object = snap is not None and snap["type"] not in {"Plane", "Axis"} and snap.get("point") is not None
+            if on_object:
+                p = Vector(snap["point"])
+                target = p if self.height_mode == "CLICK" else Vector((p.x, p.y, self.height_z()))
+            else:
+                target = ray_to_z(context, xy, self.height_z())
+            if target is None:
+                return
+            if snap is not None:
+                snap["point"] = target.copy()
+            self.target = target
+            self.matrix = placement_matrix(target, self.angle(), self.base)
+
+        def status(self, context):
+            text = (f"LMB place  |  RMB/Esc stop  |  B base point  |  R +90°  |  F 180°  |  "
+                    f"H height: {_HEIGHT_NAMES[self.height_mode]}  |  C at 3D cursor  |  "
+                    f"Repeat: {'on' if self.repeat else 'off'}")
+            if self.picking:
+                text = "Pick the point of the element that follows the mouse: LMB pick  |  RMB/Esc/B back"
+            context.workspace.status_text_set(text)
+            if context.area:
+                context.area.header_text_set(f"Place {self.type.Name}  —  height: {_HEIGHT_NAMES[self.height_mode]}")
+
+        def place(self, context, target):
+            from .terminals import place_type
+            import bonsai.core.spatial
+            m = placement_matrix(target, self.angle(), self.base)
+            obj, el = place_type(tool, context, self.type, m)
+            if self.container is not None:
+                import ifcopenshell.util.element
+                if ifcopenshell.util.element.get_container(el) != self.container:
+                    bonsai.core.spatial.assign_container(tool.Ifc, tool.Collector, tool.Spatial,
+                                                         container=self.container, objs=[obj])
+            self.placed.append(obj)
+            return obj
+
+        def pick_hover(self, context, event):
+            region, rv3d = context.region, context.region_data
+            mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+            best, bd = None, 1e9
+            for i, (_, c) in enumerate(self.candidates):
+                p = view3d_utils.location_3d_to_region_2d(region, rv3d, self.matrix @ c)
+                if p is None:
+                    continue
+                d = (p - mouse).length
+                if d < bd:
+                    best, bd = i, d
+            self.hover = best if bd < 60 else None
+
+        # --- events
+        def _modal(self, context, event):
+            if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN", "TRACKPADZOOM",
+                              "NDOF_MOTION"} or event.type.startswith(("NDOF", "NUMPAD")):
+                return {"PASS_THROUGH"}
+
+            if self.picking:
+                if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
+                    self.pick_hover(context, event)
+                elif event.type == "LEFTMOUSE" and event.value == "RELEASE" and self.hover is not None:
+                    self.base = self.candidates[self.hover][1].copy()
+                    _base_memory[self.type.GlobalId] = self.base.copy()
+                    self.picking = False
+                    self.update_target(context, event)
+                elif event.value == "PRESS" and event.type in {"RIGHTMOUSE", "ESC", "B"}:
+                    self.picking = False
+                self.status(context)
+                tool.Blender.update_viewport()
+                return {"RUNNING_MODAL"}
+
+            self.handle_mouse_move(context, event)
+            self.handle_snap_selection(context, event)
+
+            if event.value == "PRESS":
+                if event.type == "B":
+                    self.picking = True
+                    self.hover = None
+                elif event.type == "R":
+                    self.turn += math.pi / 2
+                elif event.type == "F":
+                    self.turn += math.pi
+                elif event.type == "H":
+                    keys = [k for k, _, _ in HEIGHT_MODES]
+                    self.height_mode = keys[(keys.index(self.height_mode) + 1) % len(keys)]
+                elif event.type == "C":
+                    self.place(context, context.scene.cursor.location.copy())
+                    if not self.repeat:
+                        return self.finish(context, {"FINISHED"})
+                elif event.type in {"RIGHTMOUSE", "ESC"}:
+                    return self.finish(context, {"FINISHED"} if self.placed else {"CANCELLED"})
+
+            self.update_target(context, event)
+
+            if event.type == "LEFTMOUSE" and event.value == "RELEASE" and self.target is not None:
+                self.place(context, self.target.copy())
+                if not self.repeat:
+                    return self.finish(context, {"FINISHED"})
+
+            self.status(context)
+            tool.Blender.update_viewport()
+            return {"RUNNING_MODAL"}
+
+    return IFCLIB_OT_place_equipment
+
+
+# --------------------------------------------------------------------------
+# panel
+
+
+class IFCLIB_PT_equipment(bpy.types.Panel):
+    bl_label = "Equipment"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "IFC Lib"
+    bl_parent_id = "IFCLIB_PT_main"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        lay = self.layout
+        if _bonsai() is None:
+            lay.label(text="Open an IFC project in Bonsai", icon="INFO")
+            return
+        sc = context.scene
+        lay.prop(sc, "ifclib_equip_type", text="")
+        row = lay.row(align=True)
+        row.prop(sc, "ifclib_equip_height", text="Height")
+        if sc.ifclib_equip_height == "STOREY":
+            lay.prop(sc, "ifclib_equip_offset")
+        lay.prop(sc, "ifclib_equip_repeat")
+        lay.operator("ifclib.place_equipment", icon="RESTRICT_SELECT_OFF")
+        hint(lay, "turns with a selected wall / object")
+        hint(lay, "B base point · R/F turn · H height · C cursor")
+
+
+classes = [IFCLIB_PT_equipment]
+
+
+def make_classes():
+    try:
+        return [make_place_operator()]
+    except Exception:  # Bonsai missing or changed: the rest of the add-on still works
+        import traceback
+        traceback.print_exc()
+        return []
+
+
+def register():
+    S = bpy.types.Scene
+    S.ifclib_equip_type = bpy.props.EnumProperty(name="Type", items=_type_items,
+                                                 description="Equipment type: from the project or the library folder")
+    S.ifclib_equip_height = bpy.props.EnumProperty(name="Height", items=HEIGHT_MODES, default="CLICK",
+                                                   description="Where the height comes from (H while placing)")
+    S.ifclib_equip_offset = bpy.props.FloatProperty(name="Offset", subtype="DISTANCE", default=0.0,
+                                                    description="Height above the storey (Storey + Offset)")
+    S.ifclib_equip_repeat = bpy.props.BoolProperty(name="Repeat", default=False,
+                                                   description="Keep placing until RMB / Esc")
+
+
+def unregister():
+    _Preview.uninstall()
+    for p in ("ifclib_equip_type", "ifclib_equip_height", "ifclib_equip_offset", "ifclib_equip_repeat"):
+        if hasattr(bpy.types.Scene, p):
+            delattr(bpy.types.Scene, p)
