@@ -431,6 +431,7 @@ a transition goes in where the new section meets an old one, silencers and produ
         if p.kind == "DUCT":
             counts, rows = apply_section(tool, context, objs, _section(p), self.align, p.material or MATERIAL)
             context.scene.ifclib_align = self.align  # the panel shows what F9 last chose
+            _reselect(context, objs)
             set_report(context, rows)
             msg = (f"{counts['segments']} segment(s), {counts['rebuilt']} fitting(s) rebuilt, "
                    f"{counts['transitions']} transition(s), {counts['swapped']} product(s) swapped")
@@ -452,6 +453,7 @@ a transition goes in where the new section meets an old one, silencers and produ
             t, _ = ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
         if p.kind == "PIPE":
             counts, rows = apply_pipe_section(tool, context, objs, t)
+            _reselect(context, objs)
             set_report(context, rows)
             msg = (f"{counts['segments']} pipe(s) → {t.Name}, {counts['rebuilt']} fitting(s) made again, "
                    f"{counts['transitions']} transition(s)")
@@ -466,9 +468,28 @@ a transition goes in where the new section meets an old one, silencers and produ
                 bpy.ops.object.select_all(action="DESELECT")
                 bpy.ops.bim.assign_type(relating_type=t.id(), related_object=o.name)
                 n += 1
+        _reselect(context, objs)
         set_report(context, [])
         self.report({"INFO"}, f"{n} tray segment(s) → {t.Name}")
         return {"FINISHED"}
+
+
+def _reselect(context, objs):
+    """Keep the segments selected after the change (as before the click)."""
+    alive = []
+    for o in objs:
+        try:
+            if o.name in context.view_layer.objects:
+                alive.append(o)
+        except ReferenceError:
+            pass
+    if not alive:
+        return
+    for o in context.selected_objects:
+        o.select_set(False)
+    for o in alive:
+        o.select_set(True)
+    context.view_layer.objects.active = alive[0]
 
 
 def _is_segment(tool, o):
