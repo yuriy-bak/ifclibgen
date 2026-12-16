@@ -361,7 +361,7 @@ def library_types(classes):
             _cache[key] = (f, [(t.GlobalId, t.Name, t.is_a(), getattr(t, "PredefinedType", None),
                                 getattr(t, "ElementType", None)) for t in f.by_type("IfcTypeProduct")])
         for gid, name, cls, pre, et in _cache[key][1]:
-            if cls in classes:
+            if classes is None or cls in classes:
                 out.append((path, gid, name, cls, pre, et))
     return out
 
