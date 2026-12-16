@@ -9,6 +9,7 @@ from mathutils import Matrix, Vector
 
 from . import refit
 from .ducts import _bonsai, hint, port_world
+from .ifcundo import ifc_undo
 
 
 def inline_of(context):
@@ -92,6 +93,7 @@ def transform(tool, context, el, conns, kind, distance=0.0):
     refit.apply_type(tool, context, el, t, world, poses)
 
 
+@ifc_undo
 class IFCLIB_OT_inline_side(bpy.types.Operator):
     """Put the device (e.g. the VFL) at the other end of the product: toward the main duct
 or toward the terminal (the other variant of the type, the flow direction stays)"""
@@ -129,6 +131,7 @@ or toward the terminal (the other variant of the type, the flow direction stays)
         return {"FINISHED"}
 
 
+@ifc_undo
 class IFCLIB_OT_inline_edit(bpy.types.Operator):
     """Turn, reverse or move the selected in-line product; the duct on both sides follows"""
     bl_idname = "ifclib.inline_edit"

@@ -9,6 +9,7 @@ from mathutils import Vector
 from . import refit
 from .ducts import (MATERIAL, TOL, Seg, _bonsai, connect_nearest, ensure_fitting_type, ensure_segment_type,
                     frame_matrix, place_fitting, port_world, segment_ports, segments, silencer_info, trim_to)
+from .ifcundo import ifc_undo
 
 ALIGN_ITEMS = [("CENTRE", "Centre", "Keep the duct axis"),
                ("TOP", "Top", "Keep the top of horizontal ducts (e.g. under the ceiling)"),
@@ -406,6 +407,7 @@ def apply_pipe_section(tool, context, objs, t):
     return counts, rows
 
 
+@ifc_undo
 class IFCLIB_OT_apply_section(bpy.types.Operator):
     """Give the selected segments the section on the panel: standard fittings around them are rebuilt,
 a transition goes in where the new section meets an old one, silencers and products of the run follow
@@ -428,6 +430,7 @@ a transition goes in where the new section meets an old one, silencers and produ
         objs = list(context.selected_objects)
         if p.kind == "DUCT":
             counts, rows = apply_section(tool, context, objs, _section(p), self.align, p.material or MATERIAL)
+            context.scene.ifclib_align = self.align  # the panel shows what F9 last chose
             set_report(context, rows)
             msg = (f"{counts['segments']} segment(s), {counts['rebuilt']} fitting(s) rebuilt, "
                    f"{counts['transitions']} transition(s), {counts['swapped']} product(s) swapped")
@@ -501,10 +504,15 @@ class IFCLIB_OT_select_guid(bpy.types.Operator):
 def draw_apply(lay, context):
     tool = _bonsai()
     n = sum(1 for o in context.selected_objects if _is_segment(tool, o))
+    if context.scene.ifclib_duct.kind == "DUCT":
+        r = lay.row(align=True)
+        r.label(text="Align")
+        r.prop(context.scene, "ifclib_align", expand=True)
     row = lay.row()
     row.enabled = n > 0
-    row.operator("ifclib.apply_section", text=f"Apply to Selected ({n})" if n else "Apply to Selected",
-                 icon="MOD_REMESH")
+    op = row.operator("ifclib.apply_section", text=f"Apply to Selected ({n})" if n else "Apply to Selected",
+                      icon="MOD_REMESH")
+    op.align = context.scene.ifclib_align
     rep = context.scene.ifclib_report
     if len(rep):
         box = lay.box()
@@ -521,7 +529,11 @@ classes = [IFCLIB_PG_report_item, IFCLIB_OT_apply_section, IFCLIB_OT_select_guid
 
 def register():
     bpy.types.Scene.ifclib_report = bpy.props.CollectionProperty(type=IFCLIB_PG_report_item)
+    bpy.types.Scene.ifclib_align = bpy.props.EnumProperty(
+        name="Align", items=ALIGN_ITEMS, default="CENTRE",
+        description="Which side of horizontal ducts stays in place when the section changes")
 
 
 def unregister():
+    del bpy.types.Scene.ifclib_align
     del bpy.types.Scene.ifclib_report

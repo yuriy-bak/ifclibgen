@@ -10,6 +10,7 @@ from bpy.props import StringProperty
 from mathutils import Matrix, Vector
 
 from .props import library_dir
+from .ifcundo import ifc_undo
 
 
 def _mm(context):
@@ -59,6 +60,7 @@ def _face_size(pts, c, n, x):
     return "rect", 0, max(us) - min(us), max(vs) - min(vs)
 
 
+@ifc_undo
 class IFCLIB_OT_add_port(bpy.types.Operator):
     """Add a port at the selected face (Edit Mode). Z of the port points out of the face"""
     bl_idname = "ifclib.add_port"
@@ -188,6 +190,7 @@ def build_package(context, obj):
     return Package(f"blender/{group}/{_slug(name)}", ifc, t.manufacturer, group, styles, [td])
 
 
+@ifc_undo
 class IFCLIB_OT_write_type(bpy.types.Operator):
     """Write the active mesh as a type to the library folder and rebuild its group file"""
     bl_idname = "ifclib.write_type"
