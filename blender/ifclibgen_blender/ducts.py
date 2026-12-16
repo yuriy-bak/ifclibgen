@@ -25,6 +25,10 @@ TOL = 0.005  # m
 
 
 def _bonsai():
+    import sys
+    m = sys.modules.get("bonsai.tool")
+    if m is None or not hasattr(m, "Blender"):  # never import Bonsai before it has loaded itself
+        return None
     try:
         import bonsai.tool as tool
     except ImportError:
