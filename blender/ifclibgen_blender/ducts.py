@@ -825,8 +825,16 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
                 bpy.ops.bim.mep_add_bend(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
                                          radius=w, start_length=0.05, end_length=0.05)
             elif kind == "transition":
+                # Bonsai trims both ends for its own transition; the larger duct gets its end back below
+                from .refit import _area
+                big, small = (a, b) if _area(a.section) >= _area(b.section) else (b, a)
+                mid = (small.start + small.end) / 2
+                big_end = (big.start if (big.start - mid).length < (big.end - mid).length else big.end).copy()
                 bpy.ops.bim.mep_add_transition(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
                                                start_length=0.05, end_length=0.05)
+                context.view_layer.update()
+                trim_to(tool, Seg(tool, big.obj), big_end, big_end)
+                context.view_layer.update()
             else:
                 junction(self, tool, context, a, b, end_point, self.junction, 50.0)
             new = list(set(tool.Ifc.get().by_type("IfcDuctFitting")) - before)
