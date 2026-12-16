@@ -14,6 +14,9 @@ from .ifcundo import ifc_undo
 ALIGN_ITEMS = [("CENTRE", "Centre", "Keep the duct axis"),
                ("TOP", "Top", "Keep the top of horizontal ducts (e.g. under the ceiling)"),
                ("BOTTOM", "Bottom", "Keep the bottom of horizontal ducts")]
+SIDE_ITEMS = [("CENTRE", "Centre", "Keep the duct axis across"),
+              ("EDGE", "Edge", "Keep one side face in place (Other Side: the opposite one)"),
+              ("CURSOR", "Toward Cursor", "Keep the side face nearest the 3D cursor in place")]
 
 
 class IFCLIB_PG_report_item(bpy.types.PropertyGroup):
@@ -52,6 +55,106 @@ def _shift(tool, context, obj, dz):
     obj.matrix_world = m
     context.view_layer.update()
     bpy.ops.bim.edit_object_placement(obj=obj.name)
+
+
+def _shift_by(tool, context, obj, v):
+    if v.length < 1e-7:
+        return
+    m = obj.matrix_world.copy()
+    m.translation += v
+    obj.matrix_world = m
+    context.view_layer.update()
+    bpy.ops.bim.edit_object_placement(obj=obj.name)
+
+
+def _extent(sec, v, x, y):
+    """Size of the section along v (unit, across the axis), m."""
+    if sec.shape == "round":
+        return sec.d / 1000
+    return (abs(v.dot(x)) * sec.w + abs(v.dot(y)) * sec.h) / 1000
+
+
+def _snap_side(seg, want):
+    """The side direction of seg (±x or ±y of its profile) closest to want; None if want
+    has nothing across the axis."""
+    w = want - want.dot(seg.dir) * seg.dir
+    if w.length < 1e-6:
+        return None
+    w.normalize()
+    return max((seg.x, -seg.x, seg.y, -seg.y), key=lambda c: c.dot(w)).copy()
+
+
+def _first_side(seg, side, other, cursor):
+    if side == "CURSOR":
+        _, foot, perp = seg.project(cursor)
+        return _snap_side(seg, perp)
+    z = Vector((0, 0, 1))
+    h = seg.dir.cross(z) if abs(seg.dir.z) < 0.99 else seg.x
+    v = _snap_side(seg, h)
+    return -v if (v is not None and other) else v
+
+
+def _junction_dirs(a, b, j):
+    """Travel directions: along a toward the junction point j, along b away from it."""
+    ma, mb = (a.start + a.end) / 2, (b.start + b.end) / 2
+    at = a.dir if a.dir.dot(j - ma) >= 0 else -a.dir
+    bt = b.dir if b.dir.dot(mb - j) >= 0 else -b.dir
+    return at, bt
+
+
+def side_vectors(tool, segs, side, other, cursor):
+    """{segment element: unit side vector} — the face that stays in place, the same physical
+    side along the run: through a bend the inner side stays inner, straight on it stays."""
+    import ifcopenshell.util.system
+    by_el = {s.element: s for s in segs}
+    adj = {e: [] for e in by_el}
+    for e, s in by_el.items():
+        for sp in segment_ports(tool, e):
+            c = tool.System.get_connected_port(sp)
+            if c is None:
+                continue
+            ne = ifcopenshell.util.system.get_port_element(c)
+            if ne in by_el:
+                adj[e].append((ne, port_world(tool, sp)))
+                continue
+            for p in tool.System.get_ports(ne):
+                q = tool.System.get_connected_port(p)
+                oe = ifcopenshell.util.system.get_port_element(q) if q is not None else None
+                if oe in by_el and oe != e:
+                    adj[e].append((oe, port_world(tool, sp)))
+
+    def touches_old(e):
+        for sp in segment_ports(tool, e):
+            c = tool.System.get_connected_port(sp)
+            if c is not None and ifcopenshell.util.system.get_port_element(c) not in by_el:
+                return True
+        return False
+
+    out = {}
+    order = [e for e in by_el if touches_old(e)] + list(by_el)
+    for start in order:
+        if start in out:
+            continue
+        v = _first_side(by_el[start], side, other, cursor)
+        if v is None:
+            continue
+        out[start] = v
+        queue = [start]
+        while queue:
+            e = queue.pop(0)
+            a, sa = by_el[e], out[e]
+            for ne, j in adj[e]:
+                if ne in out:
+                    continue
+                b = by_el[ne]
+                at, bt = _junction_dirs(a, b, j)
+                turn = sa.dot(bt)
+                want = -at * (1 if turn > 0 else -1) if abs(turn) > 0.3 else sa
+                nv = _snap_side(b, want)
+                if nv is not None:
+                    out[ne] = nv
+                    queue.append(ne)
+    return out
 
 
 def _width_axis(old, d):
@@ -125,7 +228,8 @@ def _family_type(tool, t, old_sec, new_sec):
     return None
 
 
-def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIAL):
+def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIAL, side="CENTRE",
+                  other_side=False):
     """Returns (counts dict, report rows)."""
     import ifcopenshell.util.system
     from .ifclibgen import fittings
@@ -135,6 +239,8 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
     if not segs:
         return counts, rows
     t, _ = ensure_segment_type(tool, new_sec, material)
+    sides = side_vectors(tool, segs, side, other_side, context.scene.cursor.location.copy()) \
+        if side != "CENTRE" else {}
     old, shift = {}, {}
     for s in segs:
         same = s.section.shape == new_sec.shape and abs(s.section.width - new_sec.width) < 0.05 \
@@ -148,8 +254,15 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
         if align != "CENTRE" and abs(s.dir.z) < 0.01:
             new_v = _vertical_size(new_sec, s.x, s.y)
             dz = (_vertical_size(s.section, s.x, s.y) - new_v) / 2000 * (1 if align == "TOP" else -1)
-        shift[s.element] = dz
-        _shift(tool, context, tool.Ifc.get_object(s.element), dz)
+        lat = Vector((0.0, 0.0, 0.0))
+        sv = sides.get(s.element)
+        if sv is not None:
+            lat = sv * (_extent(s.section, sv, s.x, s.y) - _extent(new_sec, sv, s.x, s.y)) / 2
+            if align != "CENTRE" and abs(s.dir.z) < 0.01:
+                lat.z = 0.0  # the height is Align's
+        move = Vector((0, 0, dz)) + lat
+        shift[s.element] = tuple(round(c, 6) for c in move)
+        _shift_by(tool, context, tool.Ifc.get_object(s.element), move)
         counts["segments"] += 1
     context.view_layer.update()
     changed = set(old)
@@ -196,12 +309,12 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
                         rows.append((ne, f"kept: {e}"))
                     transitions_for(ne, links)
                 continue
-            dzs = {shift.get(e, 0.0) for _, e in links}
+            dzs = {shift.get(e, (0.0, 0.0, 0.0)) for _, e in links}
             sec, params = silencer_info(ne)
             if sec is not None and all_changed and len(dzs) == 1:
                 try:
                     obj = tool.Ifc.get_object(ne)
-                    _shift(tool, context, obj, dzs.pop())
+                    _shift_by(tool, context, obj, Vector(dzs.pop()))
                     from .ducts import resize_inline
                     pkg = fittings.silencer(Seg(tool, tool.Ifc.get_object(links[0][1])).section,
                                             float(params.get("Length", 900)))
@@ -217,7 +330,7 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
                 nt = _family_type(tool, tt, first, new_sec) if tt is not None else None
                 if nt is not None:
                     try:
-                        _shift(tool, context, tool.Ifc.get_object(ne), dzs.pop())
+                        _shift_by(tool, context, tool.Ifc.get_object(ne), Vector(dzs.pop()))
                         ways = refit.placements(tool, ne, nt)
                         if ways:
                             _, world, poses = ways[0]
@@ -417,6 +530,9 @@ a transition goes in where the new section meets an old one, silencers and produ
     bl_options = {"REGISTER", "UNDO"}
 
     align: bpy.props.EnumProperty(name="Align", items=ALIGN_ITEMS, default="CENTRE")
+    side: bpy.props.EnumProperty(name="Side", items=SIDE_ITEMS, default="CENTRE")
+    other_side: bpy.props.BoolProperty(name="Other Side", default=False,
+                                       description="Edge: keep the opposite side face in place")
 
     @classmethod
     def poll(cls, context):
@@ -429,8 +545,10 @@ a transition goes in where the new section meets an old one, silencers and produ
         p = context.scene.ifclib_duct
         objs = list(context.selected_objects)
         if p.kind == "DUCT":
-            counts, rows = apply_section(tool, context, objs, _section(p), self.align, p.material or MATERIAL)
-            context.scene.ifclib_align = self.align  # the panel shows what F9 last chose
+            counts, rows = apply_section(tool, context, objs, _section(p), self.align, p.material or MATERIAL,
+                                         self.side, self.other_side)
+            sc = context.scene  # the panel shows what F9 last chose
+            sc.ifclib_align, sc.ifclib_side, sc.ifclib_other_side = self.align, self.side, self.other_side
             _reselect(context, objs)
             set_report(context, rows)
             msg = (f"{counts['segments']} segment(s), {counts['rebuilt']} fitting(s) rebuilt, "
@@ -529,11 +647,18 @@ def draw_apply(lay, context):
         r = lay.row(align=True)
         r.label(text="Align")
         r.prop(context.scene, "ifclib_align", expand=True)
+        r = lay.row(align=True)
+        r.label(text="Side")
+        r.prop(context.scene, "ifclib_side", expand=True)
+        if context.scene.ifclib_side == "EDGE":
+            lay.prop(context.scene, "ifclib_other_side")
     row = lay.row()
     row.enabled = n > 0
     op = row.operator("ifclib.apply_section", text=f"Apply to Selected ({n})" if n else "Apply to Selected",
                       icon="MOD_REMESH")
     op.align = context.scene.ifclib_align
+    op.side = context.scene.ifclib_side
+    op.other_side = context.scene.ifclib_other_side
     rep = context.scene.ifclib_report
     if len(rep):
         box = lay.box()
@@ -553,8 +678,15 @@ def register():
     bpy.types.Scene.ifclib_align = bpy.props.EnumProperty(
         name="Align", items=ALIGN_ITEMS, default="CENTRE",
         description="Which side of horizontal ducts stays in place when the section changes")
+    bpy.types.Scene.ifclib_side = bpy.props.EnumProperty(
+        name="Side", items=SIDE_ITEMS, default="CENTRE",
+        description="Which side face stays in place across the duct when the section changes")
+    bpy.types.Scene.ifclib_other_side = bpy.props.BoolProperty(
+        name="Other Side", default=False, description="Edge: keep the opposite side face in place")
 
 
 def unregister():
+    del bpy.types.Scene.ifclib_other_side
+    del bpy.types.Scene.ifclib_side
     del bpy.types.Scene.ifclib_align
     del bpy.types.Scene.ifclib_report
