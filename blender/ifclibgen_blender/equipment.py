@@ -214,6 +214,19 @@ def resolve_type(tool, choice):
 # geometry of a type (metres, type coordinates)
 
 
+def _origin_matrix(origin, unit):
+    """MappingOrigin as a 4x4 matrix with the translation in metres."""
+    import ifcopenshell.util.placement
+    if origin is None:
+        return np.eye(4)
+    try:
+        return np.array(ifcopenshell.util.placement.get_placement(origin, should_return_si=True), float)
+    except TypeError:  # older ifcopenshell: translation in file units
+        m = np.array(ifcopenshell.util.placement.get_placement(origin), float)
+        m[:3, 3] *= unit
+        return m
+
+
 def type_geometry(t):
     """(verts Nx3, tris Mx3, edges Kx2) of the type's Body, in metres; cached per type."""
     import ifcopenshell.geom
@@ -234,10 +247,8 @@ def type_geometry(t):
             verts = np.array(sh.verts, float).reshape(-1, 3)
             tris = np.array(sh.faces, int).reshape(-1, 3)
             edges = np.array(sh.edges, int).reshape(-1, 2) if len(sh.edges) else edges
-            origin = rm.MappingOrigin
-            if origin is not None and origin.is_a("IfcAxis2Placement3D"):
-                m = np.array(ifcopenshell.util.placement.get_axis2placement(origin), float)
-                m[:3, 3] *= _scale(t.file)
+            if rm.MappingOrigin is not None:
+                m = _origin_matrix(rm.MappingOrigin, _scale(t.file))
                 verts = verts @ m[:3, :3].T + m[:3, 3]
         except Exception:
             pass
@@ -245,13 +256,58 @@ def type_geometry(t):
     return _geom_cache[key]
 
 
+_body_cache = {}
+MIN_BODY_THICKNESS = 0.02  # m; thinner items are lines, arrows, door swings, markers
+
+
+def body_box(t):
+    """(lo, hi) in metres, type coordinates: the box of the casing — the biggest item of
+    the Body that is at least 20 mm thick in every direction. Door swing lines, arrows,
+    port markers and nameplates do not count. Falls back to the whole Body."""
+    import ifcopenshell.geom
+    import ifcopenshell.util.placement
+    key = (id(t.file), t.id())
+    if key in _body_cache:
+        return _body_cache[key]
+    verts = type_geometry(t)[0]
+    box = (verts.min(0), verts.max(0)) if len(verts) else None
+    maps = [m for m in (t.RepresentationMaps or [])
+            if (m.MappedRepresentation.RepresentationIdentifier or "Body") == "Body"]
+    if maps:
+        rm = maps[0]
+        unit = _scale(t.file)
+        m = _origin_matrix(rm.MappingOrigin, unit)
+        best, best_vol = None, 0.0
+        s = ifcopenshell.geom.settings()
+        for it in rm.MappedRepresentation.Items:
+            try:
+                sh = ifcopenshell.geom.create_shape(s, it)
+            except Exception:
+                continue
+            v = np.array(sh.verts, float).reshape(-1, 3)
+            if not len(v):
+                continue
+            v = v * unit  # a bare item comes in file units
+            size = v.max(0) - v.min(0)
+            if size.min() < MIN_BODY_THICKNESS:
+                continue
+            vol = float(np.prod(size))
+            if vol > best_vol:
+                best, best_vol = v, vol
+        if best is not None:
+            best = best @ m[:3, :3].T + m[:3, 3]
+            box = (best.min(0), best.max(0))
+    _body_cache[key] = box
+    return box
+
+
 def base_candidates(t, unit):
     """[(label, local Vector)] — points of the element that can follow the mouse."""
     from .terminals import type_ports
-    verts, _, _ = type_geometry(t)
+    box = body_box(t)
     out = [("Origin", Vector((0.0, 0.0, 0.0)))]
-    if len(verts):
-        lo, hi = verts.min(0), verts.max(0)
+    if box is not None:
+        lo, hi = box
         mid = (lo + hi) / 2
         for zname, z in (("top", hi[2]), ("bottom", lo[2])):
             out.append((f"Centre {zname}", Vector((mid[0], mid[1], z))))
