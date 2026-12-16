@@ -335,8 +335,27 @@ def ray_to_z(context, xy, z):
 # drawing
 
 
+def _disc(cx, cy, r, n=20):
+    """Triangle list of a filled circle (no TRI_FAN: not on every GPU backend)."""
+    rim = [(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+    out = []
+    for i in range(n):
+        out += [(cx, cy), rim[i], rim[(i + 1) % n]]
+    return out
+
+
+def _ring(cx, cy, r, n=24):
+    """Line list of a circle (no LINE_LOOP)."""
+    rim = [(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+    out = []
+    for i in range(n):
+        out += [rim[i], rim[(i + 1) % n]]
+    return out
+
+
 class _Preview:
     handler = None
+    handler_px = None
     op = None
 
     @classmethod
@@ -344,13 +363,87 @@ class _Preview:
         cls.op = op
         if cls.handler is None:
             cls.handler = bpy.types.SpaceView3D.draw_handler_add(cls.draw, (), "WINDOW", "POST_VIEW")
+        if cls.handler_px is None:
+            cls.handler_px = bpy.types.SpaceView3D.draw_handler_add(cls.draw_px, (), "WINDOW", "POST_PIXEL")
 
     @classmethod
     def uninstall(cls):
         if cls.handler is not None:
             bpy.types.SpaceView3D.draw_handler_remove(cls.handler, "WINDOW")
+        if cls.handler_px is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(cls.handler_px, "WINDOW")
         cls.handler = None
+        cls.handler_px = None
         cls.op = None
+
+    @classmethod
+    def draw_px(cls):
+        op = cls.op
+        if op is None or op.matrix is None:
+            return
+        try:
+            cls._draw_px(op)
+        except ReferenceError:
+            cls.uninstall()
+
+    @staticmethod
+    def _draw_px(op):
+        """Point markers in screen space: discs and rings drawn as triangles and lines work on
+        every GPU backend (POINTS ignore the point size on Vulkan / Metal)."""
+        import blf
+        context = bpy.context
+        region, rv3d = context.region, context.region_data
+        if region is None or rv3d is None:
+            return
+        ui = context.preferences.system.ui_scale
+        sh = gpu.shader.from_builtin("UNIFORM_COLOR")
+        line = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+        line.uniform_float("viewportSize", (region.width, region.height))
+        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_test_set("NONE")
+
+        def disc(p, r, colour):
+            b = batch_for_shader(sh, "TRIS", {"pos": _disc(p.x, p.y, r)})
+            sh.uniform_float("color", colour)
+            b.draw(sh)
+
+        def ring(p, r, colour, width):
+            line.uniform_float("lineWidth", width)
+            line.uniform_float("color", colour)
+            b = batch_for_shader(line, "LINES", {"pos": _ring(p.x, p.y, r)})
+            b.draw(line)
+
+        def label(p, text):
+            blf.size(0, 12 * ui)
+            w, h = blf.dimensions(0, text)
+            x, y = p.x + 12 * ui, p.y + 8 * ui
+            x0, y0, x1, y1 = x - 4, y - 4, x + w + 4, y + h + 4
+            bg = batch_for_shader(sh, "TRIS", {"pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)]})
+            sh.uniform_float("color", (0.0, 0.0, 0.0, 0.65))
+            bg.draw(sh)
+            blf.color(0, 1, 1, 1, 1)
+            blf.position(0, x, y, 0)
+            blf.draw(0, text)
+
+        mat = op.matrix
+        if op.picking:
+            scr = [view3d_utils.location_3d_to_region_2d(region, rv3d, mat @ c) for _, c in op.candidates]
+            for i, p in enumerate(scr):
+                if p is None or i == op.hover:
+                    continue
+                disc(p, 4.5 * ui, (1.0, 1.0, 1.0, 0.95))
+                ring(p, 5.5 * ui, (0.0, 0.0, 0.0, 0.8), 1.0)
+            if op.hover is not None and scr[op.hover] is not None:
+                p = scr[op.hover]
+                disc(p, 7 * ui, (0.3, 0.9, 0.3, 1.0))
+                ring(p, 11 * ui, (0.3, 0.9, 0.3, 1.0), 2.0)
+                label(p, op.candidates[op.hover][0])
+        else:
+            p = view3d_utils.location_3d_to_region_2d(region, rv3d, mat @ op.base)
+            if p is not None:
+                disc(p, 5 * ui, (0.3, 0.9, 0.3, 1.0))
+                ring(p, 8 * ui, (0.0, 0.0, 0.0, 0.8), 1.0)
+        gpu.state.blend_set("NONE")
 
     @classmethod
     def draw(cls):
@@ -383,25 +476,6 @@ class _Preview:
             b = batch_for_shader(line, "LINES", {"pos": [tuple(v) for v in verts]}, indices=[tuple(e) for e in op.edges])
             b.draw(line)
         gpu.state.depth_test_set("NONE")
-        pts = gpu.shader.from_builtin("UNIFORM_COLOR")
-        mat = op.matrix
-        if op.picking:
-            allp = [tuple(mat @ c) for _, c in op.candidates]
-            gpu.state.point_size_set(7)
-            b = batch_for_shader(pts, "POINTS", {"pos": allp})
-            pts.uniform_float("color", (1, 1, 1, 0.9))
-            b.draw(pts)
-            if op.hover is not None:
-                gpu.state.point_size_set(13)
-                b = batch_for_shader(pts, "POINTS", {"pos": [allp[op.hover]]})
-                pts.uniform_float("color", (0.3, 0.9, 0.3, 1))
-                b.draw(pts)
-        else:
-            gpu.state.point_size_set(10)
-            b = batch_for_shader(pts, "POINTS", {"pos": [tuple(mat @ op.base)]})
-            pts.uniform_float("color", (0.3, 0.9, 0.3, 1))
-            b.draw(pts)
-        gpu.state.point_size_set(1)
         gpu.state.blend_set("NONE")
 
 
@@ -549,7 +623,7 @@ def make_place_operator():
                 d = (p - mouse).length
                 if d < bd:
                     best, bd = i, d
-            self.hover = best if bd < 60 else None
+            self.hover = best if bd < 120 * bpy.context.preferences.system.ui_scale else None
 
         # --- events
         def _modal(self, context, event):
