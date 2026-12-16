@@ -37,6 +37,13 @@ def ifc_undo(cls):
         cls.poll = classmethod(poll)
 
     def checked(self, context):
+        # F9 runs the operator right after Blender reloads the previous undo step, before
+        # the scene is evaluated: matrices and bounding boxes of the objects are still
+        # those of the undone result. Evaluate first, so the operator sees the real state.
+        try:
+            context.view_layer.update()
+        except Exception:
+            pass
         if real_poll is not None and not real_poll(context):
             self.report({"ERROR"}, "Select what this tool works on first")
             return {"CANCELLED"}
