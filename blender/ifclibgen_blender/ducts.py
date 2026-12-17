@@ -336,10 +336,13 @@ def classify(a, b):
     """('bend'|'transition'|'junction', main, branch, branch_end_point) for two segments."""
     parallel = abs(a.dir.dot(b.dir)) > 0.9999
     for main, branch in ((a, b), (b, a)):
+        # a branch end within the branch's half size of main's end is a corner (drawn
+        # overlapping, e.g. a mitred polyline), not a tee
+        margin = max(branch.section.width, branch.section.height) / 2000 + TOL
         for p in (branch.start, branch.end):
             t, foot, perp = main.project(p)
             reach = max(main.section.width, main.section.height) / 2000 + TOL
-            if not parallel and TOL < t < main.length - TOL and perp.length <= reach:
+            if not parallel and margin < t < main.length - margin and perp.length <= reach:
                 return "junction", main, branch, p
     if parallel:
         return "transition", a, b, None
@@ -821,6 +824,17 @@ bend (ends at an angle), transition (in line), tee or tap (end of one on the sid
         from . import refit
         try:
             if kind == "bend":
+                # ends drawn past the corner (overlapping): back to the corner first, Bonsai's bend needs that
+                from .refit import _closest
+                pa, pb = _closest(a.start, a.dir, b.start, b.dir)
+                corner = (pa + pb) / 2
+                for s in (a, b):
+                    near, far = (s.start, s.end) if (s.start - corner).length < (s.end - corner).length \
+                        else (s.end, s.start)
+                    if (near - corner).dot(near - far) > TOL and (far - corner).length > TOL:
+                        trim_to(tool, s, near, s.start + s.dir * (corner - s.start).dot(s.dir))
+                context.view_layer.update()
+                a, b = (Seg(tool, s.obj) for s in (a, b))
                 w = max(a.section.width, a.section.height) / 1000
                 bpy.ops.bim.mep_add_bend(start_segment_id=a.element.id(), end_segment_id=b.element.id(),
                                          radius=w, start_length=0.05, end_length=0.05)
