@@ -238,6 +238,52 @@ def drop_transition(tool, context, element, prefer=()):
     return True
 
 
+def _same_pipe(tool, a, b):
+    """Two pipe segments of one outer Ø and wall (their types' profiles)."""
+    import ifcopenshell.util.element
+    from .families import size_of_type
+    ta, tb = ifcopenshell.util.element.get_type(a), ifcopenshell.util.element.get_type(b)
+    if ta is None or tb is None:
+        return False
+    if ta == tb:
+        return True
+    sa, sb = size_of_type(tool, ta), size_of_type(tool, tb)
+    return sa is not None and sb is not None and sa[2].same(sb[2])
+
+
+def drop_pipe_transition(tool, context, element, segs, prefer=()):
+    """A Bonsai transition between two pipes that now have one size, in one line: it goes, one pipe
+    (a changed one) is drawn on to the other and their ports are joined. False when still needed."""
+    from .ducts import trim_to
+    a, b = segs
+    if not _same_pipe(tool, a, b):
+        return False
+    oa, ob = tool.Ifc.get_object(a), tool.Ifc.get_object(b)
+    a0, a1 = tool.Model.get_flow_segment_axis(oa)
+    b0, b1 = tool.Model.get_flow_segment_axis(ob)
+    da, db = (a1 - a0).normalized(), (b1 - b0).normalized()
+    if abs(da.dot(db)) < 0.9999:
+        return False
+    off = b0 - a0
+    if (off - da * off.dot(da)).length > TOL:
+        return False  # offset: Bonsai's transition stays
+    # the ends that face each other
+    an, bn = min(((x, y) for x in (a0, a1) for y in (b0, b1)), key=lambda xy: (xy[0] - xy[1]).length)
+    if b in prefer and a not in prefer:
+        a, b, oa, ob, a0, a1, an, bn = b, a, ob, oa, b0, b1, bn, an
+    _delete(tool, element)
+    context.view_layer.update()
+
+    class _S:  # what trim_to needs
+        pass
+    sg = _S()
+    sg.obj, sg.start, sg.end = oa, a0, a1
+    trim_to(tool, sg, an, bn)
+    context.view_layer.update()
+    connect_nearest(tool, segment_ports(tool, a), segment_ports(tool, b))
+    return True
+
+
 def _family_type(tool, t, old_sec, new_sec):
     """The same product in the new size: the type name with the size swapped, from the
     project or the library folder."""
@@ -498,9 +544,10 @@ def _gap(tool, context, fixed, moving, gap):
 
 def apply_pipe_section(tool, context, objs, t):
     """Pipes: segments to type t; Bonsai bends and transitions between changed pipes are made
-    again in the new size; where the new size meets the old one a Bonsai transition goes in."""
+    again in the new size; where the new size meets the old one a Bonsai transition goes in;
+    a transition between two pipes of one size in one line goes."""
     import ifcopenshell.util.element
-    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0}
+    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0, "dropped": 0}
     rows = []
     old = {}
     for o in objs:
@@ -546,6 +593,9 @@ def apply_pipe_section(tool, context, objs, t):
                     done.add(nb)
                     counts["rebuilt"] += 1
                 elif kind == "TRANSITION" and len(segs) == 2:
+                    if drop_pipe_transition(tool, context, ne, segs, changed):
+                        counts["dropped"] += 1
+                        continue
                     _delete(tool, ne)
                     done.add(_add_transition(tool, segs[0], segs[1], data))
                     counts["rebuilt"] += 1
@@ -619,6 +669,8 @@ a transition goes in where the new section meets an old one, silencers and produ
             set_report(context, rows)
             msg = (f"{counts['segments']} pipe(s) → {t.Name}, {counts['rebuilt']} fitting(s) made again, "
                    f"{counts['transitions']} transition(s)")
+            if counts.get("dropped"):
+                msg += f", {counts['dropped']} transition(s) no longer needed removed"
             if rows:
                 msg += f"; {len(rows)} to check (list in the panel)"
             self.report({"WARNING" if rows else "INFO"}, msg)
