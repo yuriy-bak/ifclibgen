@@ -15,3 +15,6 @@ preview = ["matplotlib"]
 
 [tool.setuptools]
 packages = ["ifclibgen"]
+
+[tool.setuptools.package-data]
+ifclibgen = ["catalog/*.json"]

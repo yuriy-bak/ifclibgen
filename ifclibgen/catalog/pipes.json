@@ -1,0 +1,82 @@
+{
+  "_comment": "Pipe families. Each size: [nominal, outer Ø, wall] in mm, from the standards as commonly made (no manufacturer). Check against your own tables.",
+  "families": [
+    {
+      "key": "pipe.steel",
+      "kind": "pipe",
+      "shape": "round",
+      "name": "Steel Water Pipe",
+      "material": "Steel",
+      "type_name": "Pipe {nominal}",
+      "type_name_custom": "Pipe Ø{d}x{wall}",
+      "series": {
+        "EN 10217": [["DN15", 21.3, 2.0], ["DN20", 26.9, 2.3], ["DN25", 33.7, 2.6], ["DN32", 42.4, 2.6], ["DN40", 48.3, 2.6],
+                     ["DN50", 60.3, 3.2], ["DN65", 76.1, 3.2], ["DN80", 88.9, 3.2], ["DN100", 114.3, 3.6], ["DN125", 139.7, 4.0],
+                     ["DN150", 168.3, 4.5]],
+        "EN 10255 M": [["DN15", 21.3, 2.6], ["DN20", 26.9, 2.6], ["DN25", 33.7, 3.2], ["DN32", 42.4, 3.2], ["DN40", 48.3, 3.2],
+                       ["DN50", 60.3, 3.6], ["DN65", 76.1, 3.6], ["DN80", 88.9, 4.0], ["DN100", 114.3, 4.5], ["DN125", 139.7, 5.0],
+                       ["DN150", 165.1, 5.0]],
+        "ГОСТ 3262": [["DN15", 21.3, 2.8], ["DN20", 26.8, 2.8], ["DN25", 33.5, 3.2], ["DN32", 42.3, 3.2], ["DN40", 48.0, 3.5],
+                      ["DN50", 60.0, 3.5], ["DN65", 75.5, 4.0], ["DN80", 88.5, 4.0], ["DN100", 114.0, 4.5], ["DN125", 140.0, 4.5],
+                      ["DN150", 165.0, 4.5]]
+      }
+    },
+    {
+      "key": "pipe.copper",
+      "kind": "pipe",
+      "shape": "round",
+      "name": "Copper Pipe",
+      "material": "Copper",
+      "material_category": "copper",
+      "type_name": "Cu Pipe {nominal}",
+      "type_name_custom": "Cu Pipe Ø{d}x{wall}",
+      "series": {
+        "EN 1057": [["12x1", 12, 1.0], ["15x1", 15, 1.0], ["18x1", 18, 1.0], ["22x1", 22, 1.0], ["28x1", 28, 1.0],
+                    ["35x1.5", 35, 1.5], ["42x1.5", 42, 1.5], ["54x2", 54, 2.0], ["76.1x2", 76.1, 2.0], ["88.9x2", 88.9, 2.0],
+                    ["108x2.5", 108, 2.5]]
+      }
+    },
+    {
+      "key": "pipe.ppr",
+      "kind": "pipe",
+      "shape": "round",
+      "name": "PP-R Pipe PN20",
+      "material": "PP-R",
+      "material_category": "plastic",
+      "type_name": "PP-R Pipe {nominal}",
+      "type_name_custom": "PP-R Pipe Ø{d}x{wall}",
+      "series": {
+        "SDR 6": [["20", 20, 3.4], ["25", 25, 4.2], ["32", 32, 5.4], ["40", 40, 6.7], ["50", 50, 8.3], ["63", 63, 10.5],
+                  ["75", 75, 12.5], ["90", 90, 15.0], ["110", 110, 18.3]]
+      }
+    },
+    {
+      "key": "pipe.pe",
+      "kind": "pipe",
+      "shape": "round",
+      "name": "PE100 Water Pipe",
+      "material": "PE100",
+      "material_category": "plastic",
+      "type_name": "PE Pipe {nominal}",
+      "type_name_custom": "PE Pipe Ø{d}x{wall}",
+      "series": {
+        "SDR 11": [["20", 20, 2.0], ["25", 25, 2.3], ["32", 32, 3.0], ["40", 40, 3.7], ["50", 50, 4.6], ["63", 63, 5.8],
+                   ["75", 75, 6.8], ["90", 90, 8.2], ["110", 110, 10.0], ["160", 160, 14.6]]
+      }
+    },
+    {
+      "key": "pipe.pvc-drain",
+      "kind": "pipe",
+      "shape": "round",
+      "name": "PVC Drain Pipe",
+      "material": "PVC",
+      "material_category": "plastic",
+      "type_name": "PVC Drain {nominal}",
+      "type_name_custom": "PVC Drain Ø{d}x{wall}",
+      "series": {
+        "EN 1329": [["32", 32, 1.8], ["40", 40, 1.8], ["50", 50, 1.8], ["75", 75, 1.9], ["110", 110, 2.2], ["125", 125, 2.5],
+                    ["160", 160, 3.2]]
+      }
+    }
+  ]
+}

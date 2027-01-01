@@ -23,35 +23,63 @@ import ifcopenshell.util.system
 STYLE_PREFIX = "System: "
 SYSTEM_CLASSES = ("IfcDistributionSystem", "IfcDistributionCircuit", "IfcBuildingSystem")
 
-# usual colours by the start of the system name (SA-1 Supply Air, EA-1, FP-1 …)
-NAMED_COLOURS = [
-    (("SA", "SUPPLY", "ПРИТОК", "П"), (0.35, 0.65, 1.00)),     # supply: light blue
-    (("EA", "EXHAUST", "ВЫТЯЖ", "В"), (1.00, 0.80, 0.20)),     # exhaust: yellow
-    (("RA", "RETURN"), (0.95, 0.55, 0.20)),                    # return: orange
-    (("OA", "FA", "OUTDOOR", "FRESH"), (0.35, 0.80, 0.35)),    # outdoor air: green
-    (("FP", "FIRE", "SPRINK", "ПОЖ"), (0.90, 0.15, 0.15)),     # fire: red
-    (("SM", "SMOKE", "ДЫМ"), (0.55, 0.45, 0.40)),              # smoke: brown-grey
-    (("CW", "COLD", "ХВС"), (0.15, 0.35, 0.90)),
-    (("HW", "HOT", "ГВС"), (0.85, 0.30, 0.55)),
-]
+
+
+def _presets():
+    from . import catalog
+    return catalog.get().systems
 
 
 def _run(f, run_api):
     return run_api or (lambda cmd, **kw: ifcopenshell.api.run(cmd, f, **kw))
 
 
-def default_colour(name):
-    """A colour for a system name: by its usual prefix, else a stable colour from the name."""
+def default_colour(name, presets=None):
+    """A colour for a system name: by its prefix (SA-1 …), then by a word of it (Supply, ХВС …) as
+    the catalogue's systems say, else a stable colour from the name."""
+    presets = _presets() if presets is None else presets
     n = (name or "").strip().upper()
     head = n.replace("-", " ").replace("_", " ").split()
     first = head[0] if head else ""
     letters = "".join(c for c in first if c.isalpha())
-    for keys, rgb in NAMED_COLOURS:
-        for k in keys:
+    for p in presets:
+        if letters == p.prefix.upper():
+            return tuple(p.colour)
+    for p in presets:
+        for k in (a.upper() for a in p.aliases):
             if letters == k or (len(k) > 2 and k in n):
-                return rgb
+                return tuple(p.colour)
     h = int(hashlib.md5(n.encode()).hexdigest()[:6], 16) / 0xFFFFFF
     return colorsys.hsv_to_rgb(h, 0.6, 0.9)
+
+
+def free_number(f, prefix):
+    """The next free number for a system name starting with prefix (SA-1, SA-2 …)."""
+    import re
+    used = set()
+    for s in systems(f):
+        m = re.match(rf"^{re.escape(prefix)}-(\d+)\b", (s.Name or "").strip(), re.IGNORECASE)
+        if m:
+            used.add(int(m.group(1)))
+    n = 1
+    while n in used:
+        n += 1
+    return n
+
+
+def add_preset(f, preset, number=None, run_api=None):
+    """A new system from a catalogue preset: its class, PredefinedType and name (SA-2 Supply Air)."""
+    run = _run(f, run_api)
+    number = number or free_number(f, preset.prefix)
+    system = run("system.add_system", ifc_class=preset.ifc_class)
+    system.Name = preset.full_name(number)
+    if hasattr(system, "PredefinedType"):
+        try:
+            system.PredefinedType = preset.predefined
+        except Exception:
+            system.PredefinedType = "USERDEFINED"
+            system.ObjectType = preset.predefined
+    return system
 
 
 def systems(f):

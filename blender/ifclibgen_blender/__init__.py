@@ -9,7 +9,9 @@
 - Ducts: duct segment types made on the fly by size; fittings (bend,
   transition, tee, tap, cap) at the cursor or between two selected segments,
   silencers; duct sections.
-- Systems: spread a system along port connections, colour by system (IFC styles).
+- Selected Segment: family (catalogue) and size of the active segment, changed in place.
+- Systems: new system from the catalogue, spread a system along port connections, colour by
+  system (IFC styles).
 - Update types from library: changed types are replaced in the project, element
   ports are moved (connections stay), a short report lists what to check.
 
@@ -19,13 +21,13 @@ Needs Bonsai for everything that touches the open IFC project.
 
 import bpy
 
-from . import dock, ducts, equipment, fitting_ui, flow_ui, inline_ui, mesh_type, props, resection, systems_ui, terminals, ui, update_types
+from . import dock, ducts, equipment, fitting_ui, flow_ui, inline_ui, mesh_type, props, resection, segment_ui, systems_ui, terminals, ui, update_types
 
 classes = []
 
 
 def register():
-    classes[:] = props.classes + dock.make_classes() + mesh_type.classes + ui.classes + update_types.classes + ducts.classes + terminals.classes + systems_ui.classes + fitting_ui.classes + resection.classes + inline_ui.classes + flow_ui.classes + equipment.classes + equipment.make_classes()
+    classes[:] = props.classes + dock.make_classes() + mesh_type.classes + ui.classes + update_types.classes + ducts.classes + terminals.classes + systems_ui.classes + fitting_ui.classes + resection.classes + segment_ui.classes + inline_ui.classes + flow_ui.classes + equipment.classes + equipment.make_classes()
     for c in classes:
         bpy.utils.register_class(c)
     props.register()
@@ -35,6 +37,7 @@ def register():
     fitting_ui.register()
     inline_ui.register()
     resection.register()
+    segment_ui.register()
     flow_ui.register()
     equipment.register()
 
@@ -42,6 +45,7 @@ def register():
 def unregister():
     equipment.unregister()
     flow_ui.unregister()
+    segment_ui.unregister()
     resection.unregister()
     inline_ui.unregister()
     fitting_ui.unregister()

@@ -1,0 +1,31 @@
+{
+  "_comment": "Cable carrier families, sizes in mm (no manufacturer). Tray: widths x side heights, sheet t. Conduit: [nominal, outer Ø, wall].",
+  "families": [
+    {
+      "key": "tray.perforated",
+      "kind": "tray",
+      "shape": "tray",
+      "name": "Perforated Cable Tray",
+      "material": "Galvanised Steel",
+      "type_name": "Cable Tray {w}x{h}",
+      "thickness": 1.0,
+      "series": {
+        "Widths": [50, 100, 150, 200, 300, 400, 500, 600],
+        "Heights": [35, 50, 80, 100]
+      }
+    },
+    {
+      "key": "conduit.corrugated",
+      "kind": "conduit",
+      "shape": "round",
+      "name": "Corrugated Conduit",
+      "material": "PVC",
+      "material_category": "plastic",
+      "type_name": "Conduit {nominal}",
+      "type_name_custom": "Conduit Ø{d}x{wall}",
+      "series": {
+        "IEC 61386": [["16", 16, 2.0], ["20", 20, 2.2], ["25", 25, 2.5], ["32", 32, 3.0], ["40", 40, 3.5], ["50", 50, 4.0]]
+      }
+    }
+  ]
+}
