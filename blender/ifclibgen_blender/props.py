@@ -43,9 +43,39 @@ class IFCLIB_Preferences(bpy.types.AddonPreferences):
                     "so the files show up in Project Library",
     )
 
+    catalog_dir: StringProperty(
+        name="Own catalogue folder",
+        subtype="DIR_PATH",
+        description="JSON files like the built-in catalogue (ducts.json, pipes.json, trays.json, systems.json): "
+                    "they add families and systems, or replace built-in ones with the same key",
+    )
+    apply_mode: EnumProperty(
+        name="Selected Segment: apply",
+        items=[("IMMEDIATE", "Immediately", "A change of family or size on Selected Segment applies at once"),
+               ("BUTTON", "By Button", "Changes apply only with the Apply button")],
+        default="IMMEDIATE",
+    )
+
     def draw(self, context):
         self.layout.prop(self, "library_dir")
         self.layout.label(text="Now: " + library_dir())
+        self.layout.prop(self, "catalog_dir")
+        self.layout.prop(self, "apply_mode")
+
+
+def _prefs():
+    p = bpy.context.preferences.addons.get(__package__)
+    return p.preferences if p and p.preferences else None
+
+
+def catalog_dir():
+    p = _prefs()
+    return bpy.path.abspath(p.catalog_dir) if p and p.catalog_dir else ""
+
+
+def apply_mode():
+    p = _prefs()
+    return p.apply_mode if p else "IMMEDIATE"
 
 
 def library_dir():

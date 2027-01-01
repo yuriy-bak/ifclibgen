@@ -207,6 +207,83 @@ def insert_transition(tool, context, fixed_port, seg_el, old):
     return el
 
 
+def drop_transition(tool, context, element, prefer=()):
+    """A transition whose two segments now have one section, in one line: it goes, one segment
+    (a changed one, from `prefer`) is drawn on to the other and their ports are joined.
+    Returns True when dropped; False when it is still needed (sizes differ or the axes are offset)."""
+    conns, other = refit.connections(tool, element)
+    if len(conns) != 2 or other:
+        return False
+    a, b = conns
+    if a.out.dot(b.out) > -0.9999:
+        return False
+    y = (a.seg.x - a.seg.x.dot(a.out) * a.out)
+    if y.length < 1e-6:
+        y = a.seg.y - a.seg.y.dot(a.out) * a.out
+    y.normalize()
+    if not refit._same(a.seg.oriented(y), b.seg.oriented(y)):
+        return False
+    off = b.near - a.near
+    off = off - a.out * off.dot(a.out)
+    if off.length > TOL:
+        return False  # an offset: still a fitting of its own
+    if b.element in prefer and a.element not in prefer:
+        a, b = b, a
+    _delete(tool, element)
+    context.view_layer.update()
+    seg = Seg(tool, tool.Ifc.get_object(a.element))
+    trim_to(tool, seg, a.near, b.near)
+    context.view_layer.update()
+    connect_nearest(tool, segment_ports(tool, a.element), segment_ports(tool, b.element))
+    return True
+
+
+def _same_pipe(tool, a, b):
+    """Two pipe segments of one outer Ø and wall (their types' profiles)."""
+    import ifcopenshell.util.element
+    from .families import size_of_type
+    ta, tb = ifcopenshell.util.element.get_type(a), ifcopenshell.util.element.get_type(b)
+    if ta is None or tb is None:
+        return False
+    if ta == tb:
+        return True
+    sa, sb = size_of_type(tool, ta), size_of_type(tool, tb)
+    return sa is not None and sb is not None and sa[2].same(sb[2])
+
+
+def drop_pipe_transition(tool, context, element, segs, prefer=()):
+    """A Bonsai transition between two pipes that now have one size, in one line: it goes, one pipe
+    (a changed one) is drawn on to the other and their ports are joined. False when still needed."""
+    from .ducts import trim_to
+    a, b = segs
+    if not _same_pipe(tool, a, b):
+        return False
+    oa, ob = tool.Ifc.get_object(a), tool.Ifc.get_object(b)
+    a0, a1 = tool.Model.get_flow_segment_axis(oa)
+    b0, b1 = tool.Model.get_flow_segment_axis(ob)
+    da, db = (a1 - a0).normalized(), (b1 - b0).normalized()
+    if abs(da.dot(db)) < 0.9999:
+        return False
+    off = b0 - a0
+    if (off - da * off.dot(da)).length > TOL:
+        return False  # offset: Bonsai's transition stays
+    # the ends that face each other
+    an, bn = min(((x, y) for x in (a0, a1) for y in (b0, b1)), key=lambda xy: (xy[0] - xy[1]).length)
+    if b in prefer and a not in prefer:
+        a, b, oa, ob, a0, a1, an, bn = b, a, ob, oa, b0, b1, bn, an
+    _delete(tool, element)
+    context.view_layer.update()
+
+    class _S:  # what trim_to needs
+        pass
+    sg = _S()
+    sg.obj, sg.start, sg.end = oa, a0, a1
+    trim_to(tool, sg, an, bn)
+    context.view_layer.update()
+    connect_nearest(tool, segment_ports(tool, a), segment_ports(tool, b))
+    return True
+
+
 def _family_type(tool, t, old_sec, new_sec):
     """The same product in the new size: the type name with the size swapped, from the
     project or the library folder."""
@@ -229,16 +306,16 @@ def _family_type(tool, t, old_sec, new_sec):
 
 
 def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIAL, side="CENTRE",
-                  other_side=False):
+                  other_side=False, family=None, series=""):
     """Returns (counts dict, report rows)."""
     import ifcopenshell.util.system
     from .ifclibgen import fittings
     segs = [s for s in segments(tool, objs) if not refit._is_flex(s.element)]
-    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0}
+    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0, "dropped": 0}
     rows = []
     if not segs:
         return counts, rows
-    t, _ = ensure_segment_type(tool, new_sec, material)
+    t, _ = ensure_segment_type(tool, new_sec, material, family=family, series=series)
     sides = side_vectors(tool, segs, side, other_side, context.scene.cursor.location.copy()) \
         if side != "CENTRE" else {}
     old, shift = {}, {}
@@ -246,6 +323,11 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
         same = s.section.shape == new_sec.shape and abs(s.section.width - new_sec.width) < 0.05 \
             and abs(s.section.height - new_sec.height) < 0.05
         if same:
+            import ifcopenshell.util.element
+            if ifcopenshell.util.element.get_type(s.element) != t:  # another family of this size
+                bpy.ops.object.select_all(action="DESELECT")
+                bpy.ops.bim.assign_type(relating_type=t.id(), related_object=s.obj.name)
+                counts["segments"] += 1
             continue
         old[s.element] = _Old(s)
         bpy.ops.object.select_all(action="DESELECT")
@@ -298,6 +380,13 @@ def apply_section(tool, context, objs, new_sec, align="CENTRE", material=MATERIA
             all_ports = list(tool.System.get_ports(ne))
             all_changed = len(links) == len(all_ports)
             kind = refit.standard_kind(ne)
+            if kind == "TRANSITION" and not refit.is_manual(ne):
+                try:
+                    if drop_transition(tool, context, ne, changed):
+                        counts["dropped"] += 1
+                        continue
+                except refit.RefitError as e:
+                    rows.append((ne, f"not dropped: {e}"))
             if kind and not refit.is_manual(ne):
                 try:
                     refit.refit(tool, context, ne)
@@ -455,9 +544,10 @@ def _gap(tool, context, fixed, moving, gap):
 
 def apply_pipe_section(tool, context, objs, t):
     """Pipes: segments to type t; Bonsai bends and transitions between changed pipes are made
-    again in the new size; where the new size meets the old one a Bonsai transition goes in."""
+    again in the new size; where the new size meets the old one a Bonsai transition goes in;
+    a transition between two pipes of one size in one line goes."""
     import ifcopenshell.util.element
-    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0}
+    counts = {"segments": 0, "rebuilt": 0, "transitions": 0, "swapped": 0, "dropped": 0}
     rows = []
     old = {}
     for o in objs:
@@ -503,6 +593,9 @@ def apply_pipe_section(tool, context, objs, t):
                     done.add(nb)
                     counts["rebuilt"] += 1
                 elif kind == "TRANSITION" and len(segs) == 2:
+                    if drop_pipe_transition(tool, context, ne, segs, changed):
+                        counts["dropped"] += 1
+                        continue
                     _delete(tool, ne)
                     done.add(_add_transition(tool, segs[0], segs[1], data))
                     counts["rebuilt"] += 1
@@ -533,6 +626,10 @@ a transition goes in where the new section meets an old one, silencers and produ
     side: bpy.props.EnumProperty(name="Side", items=SIDE_ITEMS, default="CENTRE")
     other_side: bpy.props.BoolProperty(name="Other Side", default=False,
                                        description="Edge: keep the opposite side face in place")
+    source: bpy.props.EnumProperty(
+        name="From", default="PANEL", options={"HIDDEN"},
+        items=[("PANEL", "Ducts, Pipes, Trays", "The size on the Ducts, Pipes, Trays panel"),
+               ("SEGMENT", "Selected Segment", "The size on the Selected Segment panel")])
 
     @classmethod
     def poll(cls, context):
@@ -540,19 +637,23 @@ a transition goes in where the new section meets an old one, silencers and produ
         return tool is not None and any(_is_segment(tool, o) for o in context.selected_objects)
 
     def execute(self, context):
-        from .ducts import PIPE_DN, PIPE_MATERIAL, TRAY_MATERIAL, _section, ensure_pipe_type, ensure_tray_type
+        from .ducts import _section, choice, type_of_props
         tool = _bonsai()
-        p = context.scene.ifclib_duct
+        p = context.scene.ifclib_seg if self.source == "SEGMENT" else context.scene.ifclib_duct
         objs = list(context.selected_objects)
+        fam, series, _size = choice(p)
         if p.kind == "DUCT":
-            counts, rows = apply_section(tool, context, objs, _section(p), self.align, p.material or MATERIAL,
-                                         self.side, self.other_side)
+            counts, rows = apply_section(tool, context, objs, _section(p), self.align,
+                                         fam.material if fam else (p.material or MATERIAL),
+                                         self.side, self.other_side, family=fam, series=series)
             sc = context.scene  # the panel shows what F9 last chose
             sc.ifclib_align, sc.ifclib_side, sc.ifclib_other_side = self.align, self.side, self.other_side
             _reselect(context, objs)
             set_report(context, rows)
             msg = (f"{counts['segments']} segment(s), {counts['rebuilt']} fitting(s) rebuilt, "
                    f"{counts['transitions']} transition(s), {counts['swapped']} product(s) swapped")
+            if counts.get("dropped"):
+                msg += f", {counts['dropped']} transition(s) no longer needed removed"
             if rows:
                 msg += f"; {len(rows)} to check (list in the panel)"
             self.report({"WARNING" if rows else "INFO"}, msg)
@@ -561,20 +662,15 @@ a transition goes in where the new section meets an old one, silencers and produ
             return {"FINISHED"}
         # pipes and trays: the segments only
         cls = "IfcPipeSegment" if p.kind == "PIPE" else "IfcCableCarrierSegment"
-        if p.kind == "PIPE":
-            d, wall = (p.pipe_d, p.pipe_wall) if p.dn == "CUSTOM" else PIPE_DN[int(p.dn)]
-            if p.dn != "CUSTOM" and p.pipe_wall_set:
-                wall = p.pipe_wall
-            t, _ = ensure_pipe_type(tool, d, wall, None if p.dn == "CUSTOM" else f"DN{p.dn}",
-                                    p.material or PIPE_MATERIAL)
-        else:
-            t, _ = ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
+        t, _ = type_of_props(tool, p)
         if p.kind == "PIPE":
             counts, rows = apply_pipe_section(tool, context, objs, t)
             _reselect(context, objs)
             set_report(context, rows)
             msg = (f"{counts['segments']} pipe(s) → {t.Name}, {counts['rebuilt']} fitting(s) made again, "
                    f"{counts['transitions']} transition(s)")
+            if counts.get("dropped"):
+                msg += f", {counts['dropped']} transition(s) no longer needed removed"
             if rows:
                 msg += f"; {len(rows)} to check (list in the panel)"
             self.report({"WARNING" if rows else "INFO"}, msg)

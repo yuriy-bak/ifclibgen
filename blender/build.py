@@ -19,7 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ADDON = os.path.join(HERE, "ifclibgen_blender")
 CORE = os.path.join(ROOT, "ifclibgen")
-CORE_FILES = ["__init__.py", "core.py", "expr.py", "fitting_params.py", "fittings.py", "flow.py", "geometry.py", "package.py", "sections.py", "systems.py", "update.py"]
+CORE_FILES = ["__init__.py", "catalog.py", "core.py", "expr.py", "fitting_params.py", "fittings.py", "flow.py", "geometry.py", "package.py", "sections.py", "systems.py", "update.py"]
+CORE_DIRS = ["catalog"]  # data folders of the core (JSON)
 
 
 def stage(dest):
@@ -30,6 +31,8 @@ def stage(dest):
     os.makedirs(os.path.join(dest, "ifclibgen"))
     for fn in CORE_FILES:
         shutil.copy(os.path.join(CORE, fn), os.path.join(dest, "ifclibgen", fn))
+    for d in CORE_DIRS:
+        shutil.copytree(os.path.join(CORE, d), os.path.join(dest, "ifclibgen", d))
     return dest
 
 

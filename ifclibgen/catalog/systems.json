@@ -1,0 +1,20 @@
+{
+  "_comment": "Distribution systems ready to add. prefix starts the system name (SA-1 Supply Air); aliases also pick the colour. predefined: IfcDistributionSystemEnum (IFC4).",
+  "systems": [
+    {"key": "supply-air",    "prefix": "SA", "name": "Supply Air",           "predefined": "VENTILATION",       "colour": [0.35, 0.65, 1.00], "aliases": ["SUPPLY", "ПРИТОК", "П"]},
+    {"key": "exhaust-air",   "prefix": "EA", "name": "Exhaust Air",          "predefined": "EXHAUST",           "colour": [1.00, 0.80, 0.20], "aliases": ["EXHAUST", "ВЫТЯЖ", "В"]},
+    {"key": "return-air",    "prefix": "RA", "name": "Return Air",           "predefined": "VENTILATION",       "colour": [0.95, 0.55, 0.20], "aliases": ["RETURN"]},
+    {"key": "outdoor-air",   "prefix": "OA", "name": "Outdoor Air",          "predefined": "VENTILATION",       "colour": [0.35, 0.80, 0.35], "aliases": ["FA", "OUTDOOR", "FRESH"]},
+    {"key": "smoke-extract", "prefix": "SM", "name": "Smoke Extract",        "predefined": "EXHAUST",           "colour": [0.55, 0.45, 0.40], "aliases": ["SMOKE", "ДЫМ"]},
+    {"key": "heating-supply","prefix": "HS", "name": "Heating Supply",       "predefined": "HEATING",           "colour": [0.85, 0.15, 0.25], "aliases": ["HEATING SUPPLY"]},
+    {"key": "heating-return","prefix": "HR", "name": "Heating Return",       "predefined": "HEATING",           "colour": [0.30, 0.30, 0.85], "aliases": ["HEATING RETURN"]},
+    {"key": "cold-water",    "prefix": "CW", "name": "Domestic Cold Water",  "predefined": "DOMESTICCOLDWATER", "colour": [0.15, 0.35, 0.90], "aliases": ["COLD", "ХВС"]},
+    {"key": "hot-water",     "prefix": "HW", "name": "Domestic Hot Water",   "predefined": "DOMESTICHOTWATER",  "colour": [0.85, 0.30, 0.55], "aliases": ["HOT", "ГВС"]},
+    {"key": "waste-water",   "prefix": "WW", "name": "Waste Water",          "predefined": "WASTEWATER",        "colour": [0.50, 0.35, 0.20], "aliases": ["WASTE", "SEWAGE"]},
+    {"key": "rain-water",    "prefix": "RW", "name": "Rain Water",           "predefined": "RAINWATER",         "colour": [0.30, 0.70, 0.75], "aliases": ["RAIN"]},
+    {"key": "gas",           "prefix": "G",  "name": "Gas",                  "predefined": "GAS",               "colour": [0.95, 0.90, 0.10], "aliases": ["GAS"]},
+    {"key": "fire-water",    "prefix": "FP", "name": "Fire Protection Water","predefined": "FIREPROTECTION",    "colour": [0.90, 0.15, 0.15], "aliases": ["FIRE", "SPRINK", "ПОЖ"]},
+    {"key": "power",         "prefix": "PW", "name": "Power",                "predefined": "ELECTRICAL",        "colour": [0.95, 0.45, 0.10], "aliases": ["POWER"]},
+    {"key": "data",          "prefix": "DT", "name": "Data",                 "predefined": "DATA",              "colour": [0.55, 0.30, 0.80], "aliases": ["DATA"]}
+  ]
+}

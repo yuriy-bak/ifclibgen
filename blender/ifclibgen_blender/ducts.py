@@ -61,7 +61,8 @@ def profile_section(profile, scale):
     return None
 
 
-def find_segment_type(tool, sec):
+def find_segment_type(tool, sec, family=None):
+    """A duct segment type of this section (and of this family, when given)."""
     import ifcopenshell.util.element
     ifc = tool.Ifc.get()
     scale = _scale(ifc)
@@ -72,20 +73,50 @@ def find_segment_type(tool, sec):
         p = m.MaterialProfiles[0].Profile
         s = p and profile_section(p, scale)
         if s and s.shape == sec.shape and abs(s.width - sec.width) < 0.05 and abs(s.height - sec.height) < 0.05:
+            if family is not None:
+                from .families import same_family
+                if not same_family(tool, t, family):
+                    continue
             return t
     return None
 
 
-def ensure_segment_type(tool, sec, material_name=MATERIAL):
-    """Existing IfcDuctSegmentType of this section, or a new one (profile set + material)."""
-    t = find_segment_type(tool, sec)
+def _family(kind, shape, material, family):
+    """The family asked for, else the catalogue's one for this kind, shape and material."""
+    if family is not None:
+        return family
+    from .families import catalog
+    return catalog().infer_family(kind, shape, material)
+
+
+def _tag(tool, t, family, series, size):
+    if family is None:
+        return
+    from .families import tag
+    ser = series
+    if not ser and family.series:
+        ser = (family.find(size)[0] if family.shape == "round" else None) or family.series_names[0]
+    std = family.find(size)[1] if family.shape == "round" else None
+    from .ifclibgen.catalog import Size
+    tag(tool, t, family, ser if family.shape != "tray" else "", Size(nominal=std.nominal if std else size.nominal))
+
+
+def ensure_segment_type(tool, sec, material_name=MATERIAL, family=None, series=""):
+    """Existing IfcDuctSegmentType of this section and family, or a new one (profile set + material).
+    Without a family: the catalogue's one for the shape and material (spiral round, rectangular)."""
+    from .ifclibgen.catalog import Size
+    family = _family("duct", sec.shape, material_name, family)
+    t = find_segment_type(tool, sec, family)
     if t:
         return t, False
     import bonsai.core.root
     import ifcopenshell.api.material
     ifc = tool.Ifc.get()
     k = 0.001 / _scale(ifc)  # mm -> project units
-    name = section_name(sec)
+    size = Size(d=sec.d) if sec.shape == "round" else Size(w=sec.w, h=sec.h)
+    name = family.type_label(size, series) if family is not None else section_name(sec)
+    if family is not None:
+        material_name = family.material
     obj = bpy.data.objects.new(name, None)
     element = bonsai.core.root.assign_class(
         tool.Ifc, tool.Collector, tool.Root, obj=obj, ifc_class=SEGMENT_CLASS,
@@ -104,6 +135,7 @@ def ensure_segment_type(tool, sec, material_name=MATERIAL):
     profile_set.Name = name
     mp = ifcopenshell.api.material.add_profile(ifc, profile_set=profile_set, material=material)
     ifcopenshell.api.material.assign_profile(ifc, material_profile=mp, profile=profile)
+    _tag(tool, element, family, series, size)
     return element, True
 
 
@@ -162,32 +194,54 @@ def _new_segment_type(tool, ifc_class, predefined, name, profile, material_name,
     return element
 
 
-def ensure_pipe_type(tool, d, wall, label=None, material_name=PIPE_MATERIAL):
-    """Existing IfcPipeSegmentType with outer Ø d (mm), or a new one with a hollow round profile."""
+def ensure_pipe_type(tool, d, wall, label=None, material_name=PIPE_MATERIAL, family=None, series=""):
+    """Existing pipe (or conduit) segment type with outer Ø d and wall (mm) of the family, or a new
+    one with a hollow round profile. Conduits (family kind conduit) are IfcCableCarrierSegmentType."""
+    from .ifclibgen.catalog import Size
+    family = _family("pipe", "round", material_name, family)
+    conduit = family is not None and family.kind == "conduit"
+    cls, predefined = ("IfcCableCarrierSegmentType", "CONDUITSEGMENT") if conduit else ("IfcPipeSegmentType", "RIGIDSEGMENT")
     ifc = tool.Ifc.get()
     mm = _scale(ifc) * 1000
-    for t in ifc.by_type("IfcPipeSegmentType"):
+    for t in ifc.by_type(cls):
+        if conduit and t.PredefinedType != "CONDUITSEGMENT":
+            continue
         p = _profile_set_profile(t)
         if p is None or not p.is_a("IfcCircleProfileDef") or abs(p.Radius * 2 * mm - d) > 0.05:
             continue
         if p.is_a("IfcCircleHollowProfileDef") and abs(p.WallThickness * mm - wall) > 0.05:
             continue
+        if family is not None:
+            from .families import same_family
+            if not same_family(tool, t, family):
+                continue
         return t, False
     k = 1 / mm
-    std = label and PIPE_DN.get(int(label[2:]), (0, 0))[1] == wall
-    name = f"Pipe {label}" if std else (f"Pipe {label} x{wall:g}" if label else f"Pipe Ø{d:g}x{wall:g}")
+    size = Size(nominal=label or "", d=d, wall=wall)
+    if family is not None:
+        name = family.type_label(size, series)
+        material_name = family.material
+        category = family.material_category
+    else:
+        std = label and PIPE_DN.get(int(label[2:]), (0, 0))[1] == wall
+        name = f"Pipe {label}" if std else (f"Pipe {label} x{wall:g}" if label else f"Pipe Ø{d:g}x{wall:g}")
+        category = "steel"
     profile = ifc.create_entity("IfcCircleHollowProfileDef", ProfileName=f"{label + ' ' if label else ''}{d:g}x{wall:g}",
                                 ProfileType="AREA", Radius=d / 2 * k, WallThickness=wall * k)
-    return _new_segment_type(tool, "IfcPipeSegmentType", "RIGIDSEGMENT", name, profile, material_name), True
+    t = _new_segment_type(tool, cls, predefined, name, profile, material_name, category)
+    _tag(tool, t, family, series, size)
+    return t, True
 
 
-def ensure_tray_type(tool, w, h, t_mm=1.0, material_name=TRAY_MATERIAL):
-    """Existing IfcCableCarrierSegmentType W×H (mm), or a new open-top U tray."""
+def ensure_tray_type(tool, w, h, t_mm=1.0, material_name=TRAY_MATERIAL, family=None, series=""):
+    """Existing IfcCableCarrierSegmentType W×H (mm) of the family, or a new open-top U tray."""
+    from .ifclibgen.catalog import Size
+    family = _family("tray", "tray", material_name, family)
     ifc = tool.Ifc.get()
     mm = _scale(ifc) * 1000
     for t in ifc.by_type("IfcCableCarrierSegmentType"):
         p = _profile_set_profile(t)
-        if p is None:
+        if p is None or t.PredefinedType == "CONDUITSEGMENT":
             continue
         if p.is_a("IfcUShapeProfileDef"):
             pw, ph = p.Depth * mm, p.FlangeWidth * mm
@@ -196,15 +250,24 @@ def ensure_tray_type(tool, w, h, t_mm=1.0, material_name=TRAY_MATERIAL):
         else:
             continue
         if abs(pw - w) < 0.05 and abs(ph - h) < 0.05:
+            if family is not None:
+                from .families import same_family
+                if not same_family(tool, t, family):
+                    continue
             return t, False
     k = 1 / mm
-    name = f"Cable Tray {w:g}x{h:g}"
+    size = Size(w=w, h=h, t=t_mm)
+    name = family.type_label(size) if family is not None else f"Cable Tray {w:g}x{h:g}"
+    if family is not None:
+        material_name = family.material
     # U on its back: the web is the bottom (width), the flanges are the sides (height), open upwards
     pos = ifc.create_entity("IfcAxis2Placement2D", ifc.create_entity("IfcCartesianPoint", (0.0, 0.0)),
                             ifc.create_entity("IfcDirection", (0.0, 1.0)))
     profile = ifc.create_entity("IfcUShapeProfileDef", ProfileType="AREA", ProfileName=name, Position=pos,
                                 Depth=w * k, FlangeWidth=h * k, WebThickness=t_mm * k, FlangeThickness=t_mm * k)
-    return _new_segment_type(tool, "IfcCableCarrierSegmentType", "CABLETRAYSEGMENT", name, profile, material_name), True
+    t = _new_segment_type(tool, "IfcCableCarrierSegmentType", "CABLETRAYSEGMENT", name, profile, material_name)
+    _tag(tool, t, family, series, size)
+    return t, True
 
 
 # --------------------------------------------------------------------------
@@ -620,20 +683,59 @@ class IFCLIB_OT_duct_type(bpy.types.Operator):
     def execute(self, context):
         tool = _bonsai()
         p = context.scene.ifclib_duct
-        if p.kind == "PIPE":
-            if p.dn == "CUSTOM":
-                element, created = ensure_pipe_type(tool, p.pipe_d, p.pipe_wall, None, p.material or PIPE_MATERIAL)
-            else:
-                d, wall = PIPE_DN[int(p.dn)]
-                element, created = ensure_pipe_type(tool, d, p.pipe_wall if p.pipe_wall_set else wall,
-                                                    f"DN{p.dn}", p.material or PIPE_MATERIAL)
-        elif p.kind == "TRAY":
-            element, created = ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
-        else:
-            element, created = ensure_segment_type(tool, _section(p), p.material or MATERIAL)
+        element, created = type_of_props(tool, p)
         make_active_type(tool, element)
         self.report({"INFO"}, f"{element.Name} {'created' if created else 'found'} and active: draw with Shift+A")
         return {"FINISHED"}
+
+
+def type_of_props(tool, p):
+    """(type, created) of what a run panel says: its family and size, else the old way by kind."""
+    fam, series, size = choice(p)
+    if fam is not None:
+        from .families import type_for
+        return type_for(tool, fam, series, size)
+    if p.kind == "PIPE":
+        return ensure_pipe_type(tool, p.pipe_d, p.pipe_wall, None, p.material or PIPE_MATERIAL)
+    if p.kind == "TRAY":
+        return ensure_tray_type(tool, p.tray_w, p.tray_h, p.tray_t, p.material or TRAY_MATERIAL)
+    return ensure_segment_type(tool, _section(p), p.material or MATERIAL)
+
+
+def draw_run(lay, p):
+    """Family, series and size of a run panel (Ducts, Pipes, Trays and Selected Segment)."""
+    from .families import catalog
+    lay.prop(p, "family", text="")
+    fam = catalog().get(p.family)
+    if fam is None:
+        lay.label(text="No family in the catalogue for this kind", icon="ERROR")
+        return
+    if fam.shape != "tray" and len(fam.series) > 1:
+        lay.prop(p, "series", text="Series")
+    if fam.shape == "round":
+        row = lay.row(align=True)
+        row.prop(p, "size", text="")
+        if fam.kind == "duct":
+            sub = row.row(align=True)
+            sub.enabled = p.size == "CUSTOM"
+            sub.prop(p, "d")
+        else:
+            sub = row.row(align=True)
+            sub.enabled = p.size == "CUSTOM"
+            sub.prop(p, "pipe_d")
+            sub.prop(p, "pipe_wall")
+    else:
+        tray = fam.shape == "tray"
+        row = lay.row(align=True)
+        row.prop(p, "side_w", text="W")
+        if p.side_w == "CUSTOM":
+            row.prop(p, "tray_w" if tray else "w", text="")
+        row.prop(p, "side_h", text="H")
+        if p.side_h == "CUSTOM":
+            row.prop(p, "tray_h" if tray else "h", text="")
+        if tray:
+            lay.prop(p, "tray_t")
+    hint(lay, fam.material)
 
 
 KIND_ITEMS = [
@@ -700,12 +802,13 @@ def draw_silencer(lay, props, place=False):
 SHAPE_ITEMS = [("RECT", "Rect", "Rectangular W x H"), ("ROUND", "Round", "Round D")]
 
 
-def _size_props(prefix, label, w=250.0, h=300.0, d=160.0):
+def _size_props(prefix, label, w=250.0, h=300.0, d=160.0, update=None):
+    up = {"update": update} if update else {}
     return {
         prefix + "shape": bpy.props.EnumProperty(name=label, items=SHAPE_ITEMS),
-        prefix + "w": bpy.props.FloatProperty(name="W", default=w, min=10, description="Width, mm"),
-        prefix + "h": bpy.props.FloatProperty(name="H", default=h, min=10, description="Height, mm"),
-        prefix + "d": bpy.props.FloatProperty(name="D", default=d, min=10, description="Diameter, mm"),
+        prefix + "w": bpy.props.FloatProperty(name="W", default=w, min=10, description="Width, mm", **up),
+        prefix + "h": bpy.props.FloatProperty(name="H", default=h, min=10, description="Height, mm", **up),
+        prefix + "d": bpy.props.FloatProperty(name="D", default=d, min=10, description="Diameter, mm", **up),
     }
 
 
@@ -1118,34 +1221,273 @@ class IFCLIB_PT_duct_sections(bpy.types.Panel):
                 r.label(text=f"{'Standard' if item.startswith('Standard') else 'Insert'} {length:g} mm × {count}")
 
 
+def _filling(self):
+    from . import segment_ui
+    return segment_ui.is_filling()
+
+
+def _changed(self, context):
+    """A value of the run changed: on the Selected Segment panel it may apply at once."""
+    if _filling(self):
+        return
+    from . import segment_ui
+    segment_ui.changed(self, context)
+
+
 def _kind_update(self, context):
-    self.material = {"PIPE": PIPE_MATERIAL, "TRAY": TRAY_MATERIAL}.get(self.kind, MATERIAL)
+    if _filling(self):
+        return
+    from .families import families
+    fams = families(self.kind)
+    if fams:
+        self.family = fams[0].key  # -> _family_update
+    else:
+        self.material = {"PIPE": PIPE_MATERIAL, "TRAY": TRAY_MATERIAL}.get(self.kind, MATERIAL)
 
 
-def _dn_update(self, context):
-    if self.dn != "CUSTOM":
-        self.pipe_d, wall = PIPE_DN[int(self.dn)]
-        if not self.pipe_wall_set:
-            self.pipe_wall = wall
+def _family_update(self, context):
+    if _filling(self):
+        return
+    from .families import catalog
+    fam = catalog().get(self.family)
+    if fam is None:
+        return
+    prev = _filling_push()
+    try:
+        self.material = fam.material
+        if fam.kind == "duct":
+            if fam.shape == "round" and self.shape == "RECT":
+                self.d = equivalent_d(self.w, self.h)  # a round duct of the same air capacity
+            elif fam.shape == "rect" and self.shape == "ROUND":
+                self.w = self.h = self.d
+            self.shape = "ROUND" if fam.shape == "round" else "RECT"
+        if fam.series:
+            if fam.shape != "tray" and self.series not in fam.series:
+                self.series = fam.series_names[0]
+        _pick_standard(self, fam)
+    finally:
+        _filling_pop(prev)
+    _changed(self, context)
+
+
+def equivalent_d(w, h):
+    """Round duct of the same friction loss as a W×H one (Huebscher), mm."""
+    return 1.30 * (w * h) ** 0.625 / (w + h) ** 0.25
+
+
+def _pick_standard(self, fam):
+    """After a family / series change: the size nearest to what is typed in, from the series."""
+    series = self.series if self.series in fam.series else None
+    if fam.shape == "round":
+        sizes = fam.sizes(series)
+        if not sizes:
+            return
+        d = self.d if fam.kind == "duct" else self.pipe_d
+        best = min(sizes, key=lambda s: abs(s.d - d))
+        self.size = best.nominal
+        _write_size(self, fam, best)
+    else:
+        sides = fam.sides(series)
+        hs = fam.heights() if fam.shape == "tray" else sides
+        w, h = (self.tray_w, self.tray_h) if fam.shape == "tray" else (self.w, self.h)
+        if sides:
+            self.side_w = f"{min(sides, key=lambda v: abs(v - w)):g}"
+        if hs:
+            self.side_h = f"{min(hs, key=lambda v: abs(v - h)):g}"
+        _write_sides(self, fam)
+
+
+def _write_size(self, fam, size):
+    if fam.kind == "duct":
+        self.d = size.d
+    else:
+        self.pipe_d, self.pipe_wall = size.d, size.wall
+
+
+def _write_sides(self, fam):
+    for attr, key in (("side_w", "w"), ("side_h", "h")):
+        v = getattr(self, attr)
+        if v == "CUSTOM":
+            continue
+        if fam.shape == "tray":
+            setattr(self, "tray_" + key, float(v))
+        else:
+            setattr(self, key, float(v))
+
+
+def _series_update(self, context):
+    if _filling(self):
+        return
+    from .families import catalog
+    fam = catalog().get(self.family)
+    if fam is None:
+        return
+    prev = _filling_push()
+    try:
+        _pick_standard(self, fam)
+    finally:
+        _filling_pop(prev)
+    _changed(self, context)  # same geometry in the new series: the type stays, nothing changes
+
+
+def _size_update(self, context):
+    if _filling(self):
+        return
+    from .families import catalog
+    if self.size == "CUSTOM":
+        return  # the fields keep the size: nothing new until a value is typed in
+    fam = catalog().get(self.family)
+    if fam is not None:
+        std = fam.size(self.series if self.series in fam.series else None, self.size)
+        if std is not None:
+            prev = _filling_push()
+            try:
+                _write_size(self, fam, std)
+            finally:
+                _filling_pop(prev)
+    _changed(self, context)
+
+
+def _sides_update(self, context):
+    if _filling(self):
+        return
+    from .families import catalog
+    fam = catalog().get(self.family)
+    if fam is not None:
+        prev = _filling_push()
+        try:
+            _write_sides(self, fam)
+        finally:
+            _filling_pop(prev)
+    _changed(self, context)
+
+
+def _filling_push():
+    from . import segment_ui
+    return segment_ui.push_filling()
+
+
+def _filling_pop(prev):
+    from . import segment_ui
+    segment_ui.pop_filling(prev)
+
+
+def _value_update(self, context):
+    """A custom value typed in: the size / side list shows Custom if it is off the series."""
+    if _filling(self):
+        return
+    from .families import catalog
+    fam = catalog().get(self.family)
+    if fam is not None:
+        prev = _filling_push()
+        try:
+            sync_choice(self, fam)
+        finally:
+            _filling_pop(prev)
+    _changed(self, context)
+
+
+def sync_choice(self, fam):
+    """Point the size / side lists at the values typed in (Custom when off the series)."""
+    from .ifclibgen.catalog import Size
+    series = self.series if self.series in fam.series else None
+    if fam.shape == "round":
+        if fam.kind == "duct":
+            size = Size(d=self.d)
+        else:
+            size = Size(d=self.pipe_d, wall=self.pipe_wall)
+        std = next((s for s in fam.sizes(series) if s.same(size) or (fam.kind == "duct" and abs(s.d - size.d) < 0.05)),
+                   None)
+        self.size = std.nominal if std else "CUSTOM"
+        return
+    w, h = (self.tray_w, self.tray_h) if fam.shape == "tray" else (self.w, self.h)
+    sides = fam.sides(series)
+    hs = fam.heights() if fam.shape == "tray" else sides
+    self.side_w = next((f"{v:g}" for v in sides if abs(v - w) < 0.05), "CUSTOM")
+    self.side_h = next((f"{v:g}" for v in hs if abs(v - h) < 0.05), "CUSTOM")
+
+
+def choice(p):
+    """(family, series, Size) of what the props say, family None when the catalogue has none."""
+    from .families import catalog
+    from .ifclibgen.catalog import Size
+    fam = catalog().get(p.family)
+    series = p.series if fam is not None and p.series in fam.series else ""
+    if fam is None:
+        return None, "", None
+    if fam.shape == "round" and p.size != "CUSTOM":
+        std = fam.size(series or None, p.size)  # the list wins over the fields
+        if std is not None:
+            return fam, series, std
+    if fam.kind == "duct":
+        size = Size(d=p.d) if fam.shape == "round" else Size(w=p.w, h=p.h)
+    elif fam.kind in ("pipe", "conduit"):
+        size = Size(d=p.pipe_d, wall=p.pipe_wall)
+    else:
+        size = Size(w=p.tray_w, h=p.tray_h, t=p.tray_t)
+    if fam.shape != "round":
+        vals = {"w": size.w, "h": size.h}
+        for attr, key in (("side_w", "w"), ("side_h", "h")):
+            v = getattr(p, attr)
+            if v != "CUSTOM":
+                vals[key] = float(v)
+        size = Size(w=vals["w"], h=vals["h"], t=size.t)
+    return fam, series, size
+
+
+def _fam_items(self, context):
+    from .families import family_items
+    return family_items(self, context)
+
+
+def _ser_items(self, context):
+    from .families import series_items
+    return series_items(self, context)
+
+
+def _size_items(self, context):
+    from .families import size_items
+    return size_items(self, context)
+
+
+def _side_items(self, context):
+    from .families import side_items
+    return side_items(self, context)
+
+
+def _height_items(self, context):
+    from .families import height_items
+    return height_items(self, context)
 
 
 class IFCLIB_PG_duct(bpy.types.PropertyGroup):
-    __annotations__ = dict(_size_props("", "Section"))
+    __annotations__ = dict(_size_props("", "Section", update=_value_update))
     __annotations__["kind"] = bpy.props.EnumProperty(
         name="Kind", update=_kind_update,
         items=[("DUCT", "Duct", "Duct segment type (IfcDuctSegmentType)"),
                ("PIPE", "Pipe", "Pipe segment type (IfcPipeSegmentType), hollow round profile"),
                ("TRAY", "Tray", "Cable tray type (IfcCableCarrierSegmentType), U profile open at the top")])
-    __annotations__["dn"] = bpy.props.EnumProperty(
-        name="DN", default="25", update=_dn_update,
-        items=[(str(k), f"DN{k}", f"Ø{v[0]:g} × {v[1]:g}") for k, v in PIPE_DN.items()] + [("CUSTOM", "Ø × wall", "")])
-    __annotations__["pipe_d"] = bpy.props.FloatProperty(name="Ø", default=33.7, min=5, description="Outer diameter, mm")
-    __annotations__["pipe_wall"] = bpy.props.FloatProperty(name="Wall", default=2.6, min=0.1, description="Wall thickness, mm")
-    __annotations__["pipe_wall_set"] = bpy.props.BoolProperty(
-        name="Own wall", description="Use this wall thickness instead of the standard one for the DN")
-    __annotations__["tray_w"] = bpy.props.FloatProperty(name="W", default=200, min=10, description="Tray width, mm")
-    __annotations__["tray_h"] = bpy.props.FloatProperty(name="H", default=40, min=5, description="Tray side height, mm")
-    __annotations__["tray_t"] = bpy.props.FloatProperty(name="t", default=1, min=0.1, description="Sheet thickness, mm")
+    __annotations__["family"] = bpy.props.EnumProperty(
+        name="Family", items=_fam_items, update=_family_update,
+        description="Product line from the catalogue: material and size series")
+    __annotations__["series"] = bpy.props.EnumProperty(
+        name="Series", items=_ser_items, update=_series_update, description="Size series (standard) to pick from")
+    __annotations__["size"] = bpy.props.EnumProperty(
+        name="Size", items=_size_items, update=_size_update, description="Size from the series, or Custom")
+    __annotations__["side_w"] = bpy.props.EnumProperty(
+        name="W", items=_side_items, update=_sides_update, description="Width from the series, or Custom")
+    __annotations__["side_h"] = bpy.props.EnumProperty(
+        name="H", items=_height_items, update=_sides_update, description="Height from the series, or Custom")
+    __annotations__["pipe_d"] = bpy.props.FloatProperty(name="Ø", default=33.7, min=5, description="Outer diameter, mm",
+                                                        update=_value_update)
+    __annotations__["pipe_wall"] = bpy.props.FloatProperty(name="Wall", default=2.6, min=0.1,
+                                                           description="Wall thickness, mm", update=_value_update)
+    __annotations__["tray_w"] = bpy.props.FloatProperty(name="W", default=200, min=10, description="Tray width, mm",
+                                                        update=_value_update)
+    __annotations__["tray_h"] = bpy.props.FloatProperty(name="H", default=50, min=5, description="Tray side height, mm",
+                                                        update=_value_update)
+    __annotations__["tray_t"] = bpy.props.FloatProperty(name="t", default=1, min=0.1, description="Sheet thickness, mm",
+                                                        update=_value_update)
     __annotations__["material"] = bpy.props.StringProperty(name="Material", default=MATERIAL)
     __annotations__["std_rect"] = bpy.props.FloatProperty(name="Rect piece", default=1200, min=100,
                                                           description="Standard length of rectangular pieces, mm")
@@ -1174,27 +1516,7 @@ class IFCLIB_PT_ducts(bpy.types.Panel):
             return
         p = context.scene.ifclib_duct
         lay.row().prop(p, "kind", expand=True)
-        if p.kind == "PIPE":
-            row = lay.row(align=True)
-            row.prop(p, "dn", text="")
-            if p.dn == "CUSTOM":
-                row.prop(p, "pipe_d")
-                row.prop(p, "pipe_wall")
-            else:
-                d, wall = PIPE_DN[int(p.dn)]
-                row.prop(p, "pipe_wall_set", text="", icon="MODIFIER")
-                if p.pipe_wall_set:
-                    row.prop(p, "pipe_wall")
-                else:
-                    row.label(text=f"Ø{d:g} × {wall:g}")
-        elif p.kind == "TRAY":
-            row = lay.row(align=True)
-            row.prop(p, "tray_w")
-            row.prop(p, "tray_h")
-            row.prop(p, "tray_t")
-        else:
-            draw_size(lay, p, "")
-        lay.prop(p, "material")
+        draw_run(lay, p)
         lay.operator("ifclib.duct_type", icon="MOD_LENGTH")
         hint(lay, "then draw with Shift+A (or on edges of a polyline)")
         from .resection import draw_apply
